@@ -65,8 +65,12 @@ matches the invoking shell).
   the session's dmabuf_device/dmabuf_format events; LINEAR modifier
   first because GFX-tiled bos fail wlroots' begin_buffer_pass, and
   GBM_BO_USE_RENDERING is required or copy_buffer fails). wl_shm is the
-  automatic fallback. dma-buf frames have no CPU pixels, so dedup
-  always counts them changed; unchanged_streak backoff is shm-only.
+  automatic fallback. Change detection is dual-path: shm buffers are
+  pixel-compared (alpha ignored), dma-buf buffers rely on the frame
+  `damage` events (empty damage = identical frame, but only once
+  `damage_tracked` — a compositor that never sends damage keeps
+  dma-buf frames always-changed). Present damage_buffer is likewise
+  clipped to the union of the frame's damage rects.
   The chosen backend is reported to the settings dialog via
   `capture-status.json` in the config dir (written on buffer-set
   allocation; the dialog re-reads it once after open to cover the

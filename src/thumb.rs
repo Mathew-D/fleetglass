@@ -2,7 +2,7 @@
 //! drag/snapping and hover-zoom state. Wayland object creation lives in
 //! main.rs; this module owns pixel compositing and input math.
 
-use crate::capture::{Capture, ShmBuf};
+use crate::capture::{union_damage, Capture, DamageRect, ShmBuf};
 use crate::protocols::wp_viewport::WpViewport;
 use crate::protocols::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use std::sync::OnceLock;
@@ -359,32 +359,37 @@ impl Thumb {
         };
         let cap = self.capture.as_mut().unwrap();
         let buf = &cap.bufs[ready];
+        let damage = std::mem::take(&mut cap.frame_damage);
 
-        // Adaptive-rate dedup on color channels (XRGB alpha is undefined).
-        // dma-buf buffers are not CPU-readable, so they always count as
-        // changed: the compositor only copies on real damage anyway, and
-        // the blit is cheap enough that re-attaching is fine.
+        // Change detection. shm buffers are compared by pixels (XRGB
+        // alpha is undefined, so only color channels count). dma-buf
+        // buffers have no CPU access, so the compositor's damage events
+        // are the only signal — but only once we've seen the compositor
+        // actually send them (damage_tracked); otherwise every frame
+        // counts as changed, as before.
         let px = buf.storage.pixels();
-        let changed = match px {
-            Some(px) => match &self.last_frame {
-                Some(prev) => !prev
-                    .chunks_exact(4)
-                    .zip(px.chunks_exact(4))
-                    .all(|(a, b)| a[..3] == b[..3]),
-                None => true,
-            },
-            None => true,
-        };
-        if let Some(px) = px {
-            if changed {
-                self.unchanged_streak = 0;
-            } else {
-                self.unchanged_streak += 1;
-            }
-            self.last_frame =
-                Some(px[..cap.buf_w as usize * cap.buf_h as usize * 4].to_vec());
-        } else {
+        let changed = frame_changed(
+            px,
+            self.last_frame.as_deref(),
+            &damage,
+            cap.damage_tracked,
+        );
+        if changed {
             self.unchanged_streak = 0;
+        } else {
+            self.unchanged_streak += 1;
+        }
+        if changed {
+            if let Some(px) = px {
+                // Snapshot only on change: an unchanged frame's pixels
+                // already equal last_frame, so the copy would be wasted.
+                let n = cap.buf_w as usize * cap.buf_h as usize * 4;
+                if let Some(slice) = px.get(..n) {
+                    let dst = self.last_frame.get_or_insert_with(Vec::new);
+                    dst.clear();
+                    dst.extend_from_slice(slice);
+                }
+            }
         }
 
         if !self.present_logged {
@@ -400,8 +405,14 @@ impl Thumb {
         if changed && std::env::var("PS_NO_PRESENT").is_err() {
             self.content_surface
                 .attach(Some(buf.storage.buffer()), 0, 0);
-            self.content_surface
-                .damage_buffer(0, 0, cap.buf_w as i32, cap.buf_h as i32);
+            // Damage only the region the compositor says changed; fall
+            // back to full-buffer damage when it doesn't track damage
+            // or pixel diffing found changes it didn't report.
+            let (bw, bh) = (cap.buf_w as i32, cap.buf_h as i32);
+            match present_damage(&damage, bw, bh) {
+                Some((x, y, w, h)) => self.content_surface.damage_buffer(x, y, w, h),
+                None => self.content_surface.damage_buffer(0, 0, bw, bh),
+            }
             self.content_surface.commit();
             cap.bufs[ready].state = crate::capture::BufState::Attached;
         } else {
@@ -672,6 +683,53 @@ impl Thumb {
     }
 }
 
+/// Color-channel pixel equality (XRGB alpha is undefined). Lengths must
+/// match; callers guarantee that.
+fn pixels_equal(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.chunks_exact(4)
+            .zip(b.chunks_exact(4))
+            .all(|(x, y)| x[..3] == y[..3])
+}
+
+/// Decide whether a completed capture frame differs from what the
+/// content surface already shows.
+///
+/// shm buffers are CPU-readable, so pixels are authoritative. dma-buf
+/// buffers are not: the compositor's damage events are the only signal,
+/// and only once `tracked` (some damage event has arrived this session)
+/// — a compositor that never sends damage leaves every frame "changed".
+fn frame_changed(
+    px: Option<&[u8]>,
+    prev: Option<&[u8]>,
+    damage: &[DamageRect],
+    tracked: bool,
+) -> bool {
+    match px {
+        Some(px) => match prev {
+            Some(prev) => !pixels_equal(prev, px),
+            None => true,
+        },
+        None => !tracked || !damage.is_empty(),
+    }
+}
+
+/// Intersect the union of frame damage rects with the buffer bounds.
+/// Some((x, y, w, h)) means "damage just this"; None means damage the
+/// whole buffer (no damage info, or rects outside the buffer).
+fn present_damage(damage: &[DamageRect], bw: i32, bh: i32) -> Option<(i32, i32, i32, i32)> {
+    let u = union_damage(damage)?;
+    let x0 = u.x.max(0);
+    let y0 = u.y.max(0);
+    let x1 = (u.x + u.w).min(bw);
+    let y1 = (u.y + u.h).min(bh);
+    if x1 > x0 && y1 > y0 {
+        Some((x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
+}
+
 fn shorten_title(title: &str) -> String {
     // "EVE - Sir Nicorn [HQ]" -> "Sir Nicorn"
     let t = title.splitn(2, " - ").nth(1).unwrap_or(title);
@@ -741,5 +799,68 @@ mod tests {
         assert_eq!(shorten_title("EVE - Sir Nicorn [HQ]"), "Sir Nicorn");
         assert_eq!(shorten_title("EVE - Aylet"), "Aylet");
         assert_eq!(shorten_title("Random Window"), "Random Window");
+    }
+
+    // -- frame_changed / present_damage (capture damage events) ----------
+
+    fn px4(px: [u8; 4]) -> Vec<u8> {
+        px.repeat(4) // 4 pixels, one buffer's worth for tests
+    }
+
+    #[test]
+    fn pixels_equal_ignores_alpha() {
+        // XRGB alpha is undefined; only B,G,R channels count.
+        assert!(pixels_equal(&px4([10, 20, 30, 0]), &px4([10, 20, 30, 255])));
+        assert!(!pixels_equal(&px4([10, 20, 30, 0]), &px4([11, 20, 30, 0])));
+        assert!(!pixels_equal(&[0; 4], &[0; 8])); // length mismatch
+    }
+
+    #[test]
+    fn shm_frame_changed_by_pixels() {
+        let a = px4([1, 2, 3, 255]);
+        let b = px4([9, 9, 9, 255]);
+        // Identical pixels -> unchanged even with no damage info.
+        assert!(!frame_changed(Some(&a), Some(&a), &[], false));
+        assert!(frame_changed(Some(&b), Some(&a), &[], false));
+        // First frame (no previous snapshot) is always changed.
+        assert!(frame_changed(Some(&a), None, &[], false));
+    }
+
+    #[test]
+    fn dmabuf_frame_changed_by_damage() {
+        let dmg = [DamageRect { x: 0, y: 0, w: 4, h: 4 }];
+        // CPU-inaccessible buffer: damage events are the only signal.
+        assert!(frame_changed(None, None, &dmg, true));
+        // Tracked compositor + empty damage -> identical frame.
+        assert!(!frame_changed(None, None, &[], true));
+        // Compositor never sent damage -> can't prove unchanged, stay safe.
+        assert!(frame_changed(None, None, &[], false));
+        assert!(frame_changed(None, None, &dmg, false));
+    }
+
+    #[test]
+    fn present_damage_unions_and_clamps() {
+        let r = |x, y, w, h| DamageRect { x, y, w, h };
+        // Empty -> full-buffer damage.
+        assert_eq!(present_damage(&[], 100, 100), None);
+        // Single rect passes through.
+        assert_eq!(
+            present_damage(&[r(10, 20, 30, 40)], 100, 100),
+            Some((10, 20, 30, 40))
+        );
+        // Disjoint rects -> bounding box.
+        assert_eq!(
+            present_damage(&[r(0, 0, 10, 10), r(50, 60, 10, 10)], 100, 100),
+            Some((0, 0, 60, 70))
+        );
+        // Rects hanging off the buffer edge are clipped.
+        assert_eq!(
+            present_damage(&[r(90, 90, 50, 50)], 100, 100),
+            Some((90, 90, 10, 10))
+        );
+        // Fully outside -> full-buffer damage (safer than skipping).
+        assert_eq!(present_damage(&[r(200, 200, 10, 10)], 100, 100), None);
+        // Zero-area rects are ignored.
+        assert_eq!(present_damage(&[r(0, 0, 0, 10)], 100, 100), None);
     }
 }

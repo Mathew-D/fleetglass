@@ -164,6 +164,37 @@ pub struct CapBuf {
     pub state: BufState,
 }
 
+/// A damaged rectangle in buffer coordinates, accumulated from
+/// ext_image_copy_capture_frame_v1.damage events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DamageRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Bounding box of a damage list; None when nothing (positive-area)
+/// was damaged.
+pub fn union_damage(rects: &[DamageRect]) -> Option<DamageRect> {
+    let mut it = rects.iter().filter(|r| r.w > 0 && r.h > 0);
+    let first = *it.next()?;
+    let (mut x0, mut y0) = (first.x as i64, first.y as i64);
+    let (mut x1, mut y1) = (first.x as i64 + first.w as i64, first.y as i64 + first.h as i64);
+    for r in it {
+        x0 = x0.min(r.x as i64);
+        y0 = y0.min(r.y as i64);
+        x1 = x1.max(r.x as i64 + r.w as i64);
+        y1 = y1.max(r.y as i64 + r.h as i64);
+    }
+    Some(DamageRect {
+        x: x0 as i32,
+        y: y0 as i32,
+        w: (x1 - x0) as i32,
+        h: (y1 - y0) as i32,
+    })
+}
+
 /// Per-window capture session: protocol objects plus frame state.
 pub struct Capture {
     pub deps: CaptureDeps,
@@ -194,6 +225,14 @@ pub struct Capture {
     pub active_buf: usize,
     /// Buffer index holding the completed frame ready to present.
     pub ready_buf: usize,
+    /// Damage rects the compositor reported for the in-flight frame
+    /// (consumed by present_content). Only meaningful when
+    /// damage_tracked; empty then means the frame is identical.
+    pub frame_damage: Vec<DamageRect>,
+    /// Set once any frame damage event arrives this session. Distinguishes
+    /// "compositor tracks damage and this frame is clean" from "compositor
+    /// never sends damage", where dma-buf frames must stay always-changed.
+    pub damage_tracked: bool,
 }
 
 impl Capture {
@@ -229,6 +268,8 @@ impl Capture {
             active_frame: None,
             active_buf: usize::MAX,
             ready_buf: usize::MAX,
+            frame_damage: Vec::new(),
+            damage_tracked: false,
         }
     }
 
@@ -254,6 +295,7 @@ impl Capture {
         self.ready = false;
         self.failed = None;
         self.ready_buf = usize::MAX;
+        self.frame_damage.clear();
         if std::env::var("PS_DEBUG").is_ok() {
             eprintln!("[req-frame] {}x{} buf#{bi}", self.buf_w, self.buf_h);
         }
@@ -290,4 +332,41 @@ pub fn save_png(buf: &ShmBuf, w: u32, h: u32, path: &std::path::Path) -> std::io
     }
     writer.write_image_data(&rgb)?;
     Ok(writer.finish()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(x: i32, y: i32, w: i32, h: i32) -> DamageRect {
+        DamageRect { x, y, w, h }
+    }
+
+    #[test]
+    fn union_damage_empty_is_none() {
+        assert_eq!(union_damage(&[]), None);
+        // Zero/negative-area rects don't count as damage.
+        assert_eq!(union_damage(&[r(0, 0, 0, 5), r(1, 1, 5, -2)]), None);
+    }
+
+    #[test]
+    fn union_damage_single_rect() {
+        assert_eq!(union_damage(&[r(3, 4, 10, 20)]), Some(r(3, 4, 10, 20)));
+    }
+
+    #[test]
+    fn union_damage_overlapping_rects() {
+        assert_eq!(
+            union_damage(&[r(0, 0, 10, 10), r(5, 5, 10, 10)]),
+            Some(r(0, 0, 15, 15))
+        );
+    }
+
+    #[test]
+    fn union_damage_disjoint_rects_bounding_box() {
+        assert_eq!(
+            union_damage(&[r(0, 0, 5, 5), r(20, 30, 5, 5)]),
+            Some(r(0, 0, 25, 35))
+        );
+    }
 }

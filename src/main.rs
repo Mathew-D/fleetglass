@@ -806,6 +806,25 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for ClientState {
         // ready/failed; only those two end the frame's lifecycle.
         let terminal = matches!(event, FrameEvent::Ready {} | FrameEvent::Failed { .. });
         if !terminal {
+            // Damage rects describe what changed vs the last ready frame.
+            // One frame is in flight per capture, so push straight onto
+            // the session state; present_content consumes them.
+            if let FrameEvent::Damage { x, y, width, height } = event {
+                let mut inner = state.inner.borrow_mut();
+                if let Some(&idx) = inner.frame_to_thumb.get(&frame.id()) {
+                    if let Some(cap) =
+                        inner.thumbs.get_mut(idx).and_then(|t| t.capture.as_mut())
+                    {
+                        cap.damage_tracked = true;
+                        cap.frame_damage.push(capture::DamageRect {
+                            x,
+                            y,
+                            w: width,
+                            h: height,
+                        });
+                    }
+                }
+            }
             return;
         }
         let mut inner = state.inner.borrow_mut();
@@ -835,6 +854,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for ClientState {
                         if cap.active_buf != usize::MAX && cap.active_buf < cap.bufs.len() {
                             cap.bufs[cap.active_buf].state = capture::BufState::Free;
                         }
+                        cap.frame_damage.clear();
                         cap.failed = Some(format!("{reason:?}"));
                         eprintln!("[frame] FAILED thumb {idx}: {reason:?}");
                     }
@@ -1357,6 +1377,8 @@ fn respawn_capture(inner: &mut Inner, idx: usize, target_w: f64, qh: &QueueHandl
     cap.req_at = None;
     cap.active_buf = usize::MAX;
     cap.ready_buf = usize::MAX;
+    cap.frame_damage.clear();
+    cap.damage_tracked = false;
     let source = deps.src_mgr.create_source(&deps.handle, qh, ());
     let session = deps.cap_mgr.create_session(
         &source,
