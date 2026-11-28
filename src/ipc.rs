@@ -78,9 +78,13 @@ pub fn capture_scale(id: &str, scale: f32) {
 }
 
 /// Spawn a thread streaming `windows` snapshots; events arrive as `Value`s
-/// on the returned receiver (the `data` payload of each event).
-pub fn subscribe_windows() -> mpsc::Receiver<Vec<Value>> {
+/// on the returned receiver (the `data` payload of each event). The second
+/// return value is an eventfd signalled on every snapshot so the main loop
+/// can poll it alongside the wayland socket instead of waking on a fixed
+/// tick; -1 if creation failed.
+pub fn subscribe_windows() -> (mpsc::Receiver<Vec<Value>>, i32) {
     let (tx, rx) = mpsc::channel();
+    let evt = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     let path = socket_path();
     thread::spawn(move || {
         loop {
@@ -109,6 +113,16 @@ pub fn subscribe_windows() -> mpsc::Receiver<Vec<Value>> {
                         if tx.send(entries).is_err() {
                             return Ok(());
                         }
+                        if evt >= 0 {
+                            let one: u64 = 1;
+                            unsafe {
+                                libc::write(
+                                    evt,
+                                    &one as *const u64 as *const libc::c_void,
+                                    8,
+                                );
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -117,5 +131,5 @@ pub fn subscribe_windows() -> mpsc::Receiver<Vec<Value>> {
             thread::sleep(Duration::from_secs(2));
         }
     });
-    rx
+    (rx, evt)
 }

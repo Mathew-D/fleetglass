@@ -358,8 +358,23 @@ impl Thumb {
             _ => return,
         };
         let cap = self.capture.as_mut().unwrap();
-        let buf = &cap.bufs[ready];
         let damage = std::mem::take(&mut cap.frame_damage);
+
+        // Fold this frame's damage into the other buffers' accumulators:
+        // they are now staler by these rects, while the just-captured
+        // buffer is current again. request_frame() replays each buffer's
+        // accum as its damage_buffer hint on the next reuse.
+        if cap.damage_tracked {
+            for (j, b) in cap.bufs.iter_mut().enumerate() {
+                if j == ready {
+                    b.accum.clear();
+                    b.used = true;
+                } else {
+                    b.accum.extend_from_slice(&damage);
+                }
+            }
+        }
+        let buf = &cap.bufs[ready];
 
         // Change detection. shm buffers are compared by pixels (XRGB
         // alpha is undefined, so only color channels count). dma-buf

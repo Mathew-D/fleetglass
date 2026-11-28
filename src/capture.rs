@@ -162,6 +162,14 @@ pub enum BufState {
 pub struct CapBuf {
     pub storage: BufStorage,
     pub state: BufState,
+    /// Regions where this buffer's content differs from the newest
+    /// captured frame, accumulated from frame damage events since its
+    /// last capture. Sent as the damage_buffer hint on reuse so the
+    /// compositor can skip re-copying unchanged regions.
+    pub accum: Vec<DamageRect>,
+    /// This wl_buffer has completed at least one capture; until then the
+    /// protocol requires declaring full-buffer damage.
+    pub used: bool,
 }
 
 /// A damaged rectangle in buffer coordinates, accumulated from
@@ -193,6 +201,58 @@ pub fn union_damage(rects: &[DamageRect]) -> Option<DamageRect> {
         w: (x1 - x0) as i32,
         h: (y1 - y0) as i32,
     })
+}
+
+/// Drop rects that would trip invalid_buffer_damage (negative origin,
+/// non-positive size) and clip them to the buffer bounds.
+pub fn clamp_damage(rects: &[DamageRect], w: i32, h: i32) -> Vec<DamageRect> {
+    rects
+        .iter()
+        .filter_map(|r| {
+            let x0 = r.x.max(0);
+            let y0 = r.y.max(0);
+            let x1 = (r.x + r.w).min(w);
+            let y1 = (r.y + r.h).min(h);
+            (x1 > x0 && y1 > y0).then(|| DamageRect {
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            })
+        })
+        .collect()
+}
+
+/// Damage to declare via frame.damage_buffer when capturing into a
+/// buffer. None means "damage the whole buffer" (first capture of this
+/// wl_buffer, or the compositor doesn't send damage events). Some(rects)
+/// are sent individually; a lone 1x1 means nothing changed since this
+/// buffer was last captured.
+pub fn request_damage(
+    buffer_used: bool,
+    tracked: bool,
+    accum: &[DamageRect],
+    w: i32,
+    h: i32,
+) -> Option<Vec<DamageRect>> {
+    if !tracked || !buffer_used {
+        return None;
+    }
+    let rects = clamp_damage(accum, w, h);
+    if rects.is_empty() {
+        return Some(vec![DamageRect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+        }]);
+    }
+    // Beyond a handful of rects the union is cheaper to send and nearly
+    // as precise.
+    if rects.len() > 16 {
+        return union_damage(&rects).map(|u| vec![u]);
+    }
+    Some(rects)
 }
 
 /// Per-window capture session: protocol objects plus frame state.
@@ -303,7 +363,25 @@ impl Capture {
         self.active_buf = bi;
         let frame: ExtImageCopyCaptureFrameV1 = self.session.create_frame(qh, ());
         frame.attach_buffer(self.bufs[bi].storage.buffer());
-        frame.damage_buffer(0, 0, self.buf_w as i32, self.buf_h as i32);
+        // Damage hint: accumulated changes since this wl_buffer was last
+        // captured let the compositor skip re-copying unchanged regions.
+        // First capture of a buffer (or untracked damage) must declare
+        // the whole buffer.
+        let b = &self.bufs[bi];
+        match request_damage(
+            b.used,
+            self.damage_tracked,
+            &b.accum,
+            self.buf_w as i32,
+            self.buf_h as i32,
+        ) {
+            None => frame.damage_buffer(0, 0, self.buf_w as i32, self.buf_h as i32),
+            Some(rects) => {
+                for r in rects {
+                    frame.damage_buffer(r.x, r.y, r.w, r.h);
+                }
+            }
+        }
         frame.capture();
         self.active_frame = Some(frame.clone());
         Some(frame)
@@ -367,6 +445,56 @@ mod tests {
         assert_eq!(
             union_damage(&[r(0, 0, 5, 5), r(20, 30, 5, 5)]),
             Some(r(0, 0, 25, 35))
+        );
+    }
+
+    #[test]
+    fn clamp_damage_drops_invalid_and_clips() {
+        // Negative origin and non-positive sizes would be a protocol
+        // error; out-of-bounds rects are clipped instead.
+        assert_eq!(
+            clamp_damage(&[r(-5, 0, 10, 10), r(0, 0, 0, 5), r(90, 90, 50, 50)], 100, 100),
+            vec![r(0, 0, 5, 10), r(90, 90, 10, 10)]
+        );
+        assert!(clamp_damage(&[r(200, 200, 10, 10)], 100, 100).is_empty());
+    }
+
+    #[test]
+    fn request_damage_full_when_untracked_or_unused() {
+        let accum = [r(0, 0, 10, 10)];
+        // First capture of a wl_buffer must declare full damage.
+        assert_eq!(request_damage(false, true, &accum, 100, 100), None);
+        // Compositor that never sends damage -> client can't track either.
+        assert_eq!(request_damage(true, false, &accum, 100, 100), None);
+        assert_eq!(request_damage(false, false, &[], 100, 100), None);
+    }
+
+    #[test]
+    fn request_damage_minimal_when_nothing_changed() {
+        // Used buffer + tracked compositor + empty accum -> 1x1 hint.
+        assert_eq!(
+            request_damage(true, true, &[], 100, 100),
+            Some(vec![r(0, 0, 1, 1)])
+        );
+        // Accum that clamps to nothing is the same case.
+        assert_eq!(
+            request_damage(true, true, &[r(500, 500, 10, 10)], 100, 100),
+            Some(vec![r(0, 0, 1, 1)])
+        );
+    }
+
+    #[test]
+    fn request_damage_passes_rects_and_unions_large_sets() {
+        let few = [r(0, 0, 10, 10), r(50, 50, 10, 10)];
+        assert_eq!(
+            request_damage(true, true, &few, 100, 100),
+            Some(vec![r(0, 0, 10, 10), r(50, 50, 10, 10)])
+        );
+        // >16 rects collapse to their bounding box.
+        let many: Vec<DamageRect> = (0..20).map(|i| r(i * 2, 0, 1, 1)).collect();
+        assert_eq!(
+            request_damage(true, true, &many, 100, 100),
+            Some(vec![r(0, 0, 39, 1)])
         );
     }
 }

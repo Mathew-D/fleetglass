@@ -353,6 +353,9 @@ struct Inner {
     /// surfaces are unscaled), so this survives surface-focus switches.
     last_ptr: Option<(f64, f64)>,
     ipc_rx: Option<mpsc::Receiver<Vec<Value>>>,
+    /// eventfd signalled by the IPC thread on each windows snapshot;
+    /// polled alongside the wayland socket. -1 if unavailable.
+    ipc_evt_fd: i32,
     /// Last config.json contents we loaded or wrote ourselves; the watcher
     /// only reloads when the file differs (our own position saves included).
     cfg_text: String,
@@ -400,6 +403,7 @@ impl Default for Inner {
             hidden_window: None,
             last_ptr: None,
             ipc_rx: None,
+            ipc_evt_fd: -1,
             cfg_text: String::new(),
             tray_rx: None,
             thumbs_hidden: false,
@@ -2026,7 +2030,12 @@ fn main() -> Result<(), String> {
     }
     eprintln!("[main] globals bound");
     state.inner.borrow_mut().settings = settings;
-    state.inner.borrow_mut().ipc_rx = Some(ipc_mod::subscribe_windows());
+    {
+        let (rx, evt_fd) = ipc_mod::subscribe_windows();
+        let mut inner = state.inner.borrow_mut();
+        inner.ipc_rx = Some(rx);
+        inner.ipc_evt_fd = evt_fd;
+    }
     state.inner.borrow_mut().tray_rx = tray::spawn();
     {
         let mut inner = state.inner.borrow_mut();
@@ -2036,7 +2045,6 @@ fn main() -> Result<(), String> {
         }
     }
 
-    let mut last_poll = Instant::now();
     let mut last_windows = ipc_mod::windows();
     let mut last_resnap = Instant::now();
     let mut last_cfg_check = Instant::now();
@@ -2168,6 +2176,8 @@ fn main() -> Result<(), String> {
                                                         storage:
                                                             capture::BufStorage::Dma(d),
                                                         state: capture::BufState::Free,
+                                                        accum: Vec::new(),
+                                                        used: false,
                                                     });
                                                     dma_made = true;
                                                 }
@@ -2198,6 +2208,8 @@ fn main() -> Result<(), String> {
                                         cap.bufs.push(capture::CapBuf {
                                             storage: capture::BufStorage::Shm(b),
                                             state: capture::BufState::Free,
+                                            accum: Vec::new(),
+                                            used: false,
                                         });
                                     }
                                 }
@@ -2315,9 +2327,10 @@ fn main() -> Result<(), String> {
             let mut inner = state.inner.borrow_mut();
             let shm = inner.shm.clone();
             if shm.is_some() {
-                // Spread surface commits across loop passes: several frames
-                // readying in one batch would otherwise commit back-to-back.
-                for i in presents.into_iter().take(1) {
+                // Spread surface commits across a few loop passes: a big
+                // batch committing back-to-back can hitch the compositor,
+                // but one-per-tick stacks up to N*4ms of latency.
+                for i in presents.into_iter().take(4) {
                     if let Some(t) = inner.thumbs.get_mut(i) {
                         t.present_content();
                     }
@@ -2400,23 +2413,74 @@ fn main() -> Result<(), String> {
             }
         }
 
-        // 4. Sleep until next tick or wayland activity.
-        let elapsed = last_poll.elapsed();
-        let tick = Duration::from_millis(4);
-        if elapsed < tick {
-            let backend = conn.backend();
-            let fd = backend.poll_fd();
-            let mut pfd = libc::pollfd {
+        // 4. Sleep until the next deadline or wayland/IPC activity.
+        //    Deadlines: frame requests (next_req), hover-zoom leave
+        //    timers, the 500ms config check, the 2s resnap fallback.
+        //    Capped at 200ms so tray commands (plain mpsc, not
+        //    pollable) stay responsive; busy thumbs keep the old ~4ms
+        //    cadence via the due-now -> 4ms floor.
+        let now = Instant::now();
+        let mut wake = now + Duration::from_millis(200);
+        {
+            let inner = state.inner.borrow();
+            for t in &inner.thumbs {
+                if t.hidden || t.minimized {
+                    continue;
+                }
+                // Only thumbs that could actually fire a request
+                // contribute a deadline; in-flight frames wake the poll
+                // via wayland events instead.
+                let requestable = t
+                    .capture
+                    .as_ref()
+                    .map(|c| !c.pending && !c.ready && !c.bufs.is_empty())
+                    .unwrap_or(false);
+                if requestable {
+                    wake = wake.min(t.next_req.max(now));
+                }
+                if let Some(h) = t.hover_leave_at {
+                    wake = wake.min(h.max(now));
+                }
+            }
+        }
+        wake = wake.min(last_cfg_check + Duration::from_millis(500));
+        wake = wake.min(last_resnap + Duration::from_secs(2));
+        // Deadline already past (due work, or a thumb waiting on a
+        // buffer release): keep the old ~4ms cadence. Otherwise sleep
+        // exactly until the next deadline, capped at 200ms.
+        let d = wake.saturating_duration_since(now);
+        let timeout = if d.is_zero() {
+            4
+        } else {
+            d.as_millis().clamp(1, 200) as i32
+        };
+        let backend = conn.backend();
+        let fd = backend.poll_fd();
+        let ipc_fd = state.inner.borrow().ipc_evt_fd;
+        let mut fds = [
+            libc::pollfd {
                 fd: fd.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
-            };
-            let timeout = (tick - elapsed).as_millis().min(50) as i32;
+            },
+            libc::pollfd {
+                fd: ipc_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if ipc_fd >= 0 { 2 } else { 1 };
+        unsafe {
+            libc::poll(fds.as_mut_ptr(), nfds, timeout);
+        }
+        // Drain the IPC eventfd so it doesn't stay readable; the mpsc
+        // side is drained at the top of the next iteration.
+        if nfds == 2 && fds[1].revents & libc::POLLIN != 0 {
+            let mut buf = [0u8; 8];
             unsafe {
-                libc::poll(&mut pfd, 1, timeout);
+                libc::read(ipc_fd, buf.as_mut_ptr() as *mut libc::c_void, 8);
             }
         }
-        last_poll = Instant::now();
     }
 }
 

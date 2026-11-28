@@ -29,7 +29,9 @@ matches the invoking shell).
 
 ## Module layout (src/)
 
-- `main.rs` (bin `fleetglass`): event loop (~4ms tick), IPC window snapshots, thumb spawn/
+- `main.rs` (bin `fleetglass`): event loop (deadline-driven sleep:
+  polls the wayland fd plus an IPC eventfd, wakes for frame requests,
+  hover timers, config/resnap checks, 200ms cap for tray latency), IPC window snapshots, thumb spawn/
   remove, focus state, drag input, settings load/reload watcher,
   hotkey dispatch, tray command drain, unit tests.
 - `capture.rs`: capture sessions, 3 rotating buffers per thumb (dmabuf
@@ -70,7 +72,11 @@ matches the invoking shell).
   `damage` events (empty damage = identical frame, but only once
   `damage_tracked` — a compositor that never sends damage keeps
   dma-buf frames always-changed). Present damage_buffer is likewise
-  clipped to the union of the frame's damage rects.
+  clipped to the union of the frame's damage rects. Each CapBuf also
+  accumulates damage since its last capture and replays it as the
+  frame's damage_buffer hint on reuse (full damage on a buffer's first
+  capture or when untracked), so Umbriel can skip unchanged copy
+  regions.
   The chosen backend is reported to the settings dialog via
   `capture-status.json` in the config dir (written on buffer-set
   allocation; the dialog re-reads it once after open to cover the
