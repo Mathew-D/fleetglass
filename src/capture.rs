@@ -1,0 +1,293 @@
+//! ext-image-copy-capture session state and wl_shm buffer helpers.
+//!
+//! Mirrors podsight_pkg/umbriel.py's _CaptureSession: constraint events
+//! accumulate until `done`, then a memfd-backed wl_shm buffer is created;
+//! frames are requested one at a time via create_frame/attach/damage/capture.
+
+use crate::protocols::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
+use crate::protocols::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1;
+use crate::protocols::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
+use crate::protocols::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1;
+use crate::protocols::ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1;
+use crate::protocols::ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1;
+use std::time::Instant;
+use std::os::fd::BorrowedFd;
+use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool};
+use wayland_client::{Dispatch, QueueHandle};
+
+/// A memfd + mmap + wl_shm pool/buffer set, used for both capture buffers
+/// (compositor writes frames) and display buffers (we write pixels).
+pub struct ShmBuf {
+    fd: i32,
+    ptr: *mut libc::c_void,
+    len: usize,
+    _pool: wl_shm_pool::WlShmPool,
+    pub buffer: wl_buffer::WlBuffer,
+}
+
+impl ShmBuf {
+    pub fn pixels(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+    }
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.len) }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl ShmBuf {
+    /// Send wl_buffer/wl_shm_pool destroy requests before the Rust drop
+    /// (which only unmaps). Needed when respawning capture sessions.
+    pub fn destroy_protocol(&mut self) {
+        self.buffer.clone().destroy();
+        self._pool.clone().destroy();
+    }
+}
+
+impl Drop for ShmBuf {
+    fn drop(&mut self) {
+        // Release the protocol objects too; munmap alone leaks them
+        // server-side until the client disconnects.
+        self.destroy_protocol();
+        unsafe {
+            libc::munmap(self.ptr, self.len);
+            libc::close(self.fd);
+        }
+    }
+}
+
+/// Allocate a w*h*4 shm buffer. `fmt` is a wl_shm format (0=ARGB8888,
+/// 1=XRGB8888); memory order is always B,G,R,(A/X) little-endian.
+pub fn make_shm_buf(
+    shm: &wl_shm::WlShm,
+    w: u32,
+    h: u32,
+    fmt: wl_shm::Format,
+    qh: &QueueHandle<crate::ClientState>,
+) -> Option<ShmBuf> {
+    let stride = w as usize * 4;
+    let len = stride * h as usize;
+    let fd = unsafe { libc::memfd_create(b"fleetglass\0".as_ptr() as *const libc::c_char, 0) };
+    if fd < 0 || unsafe { libc::ftruncate(fd, len as libc::off_t) } != 0 {
+        return None;
+    }
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        unsafe { libc::close(fd) };
+        return None;
+    }
+    let pool = shm.create_pool(unsafe { BorrowedFd::borrow_raw(fd) }, len as i32, qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        w as i32,
+        h as i32,
+        stride as i32,
+        fmt,
+        qh,
+        (),
+    );
+    Some(ShmBuf {
+        fd,
+        ptr,
+        len,
+        _pool: pool,
+        buffer,
+    })
+}
+
+/// Everything needed to tear down and recreate a capture session when the
+/// thumbnail size (and therefore capture-scale) changes. buffer_size is
+/// fixed at session creation, so a resize requires a fresh session.
+#[derive(Clone)]
+pub struct CaptureDeps {
+    pub src_mgr: ExtForeignToplevelImageCaptureSourceManagerV1,
+    pub cap_mgr: ExtImageCopyCaptureManagerV1,
+    pub handle: ExtForeignToplevelHandleV1,
+    pub window_id: String,
+    pub window_w: f64,
+}
+
+/// Backing store for a capture buffer: CPU shm (readable pixels, GPU
+/// readback on copy) or GPU dma-buf (no CPU access, zero-copy end to end).
+pub enum BufStorage {
+    Shm(ShmBuf),
+    Dma(crate::gbm::DmaBuf),
+}
+
+impl BufStorage {
+    pub fn buffer(&self) -> &wl_buffer::WlBuffer {
+        match self {
+            BufStorage::Shm(s) => &s.buffer,
+            BufStorage::Dma(d) => &d.buffer,
+        }
+    }
+    /// CPU pixel access for dedup/debug; None for dma-buf buffers.
+    pub fn pixels(&self) -> Option<&[u8]> {
+        match self {
+            BufStorage::Shm(s) => Some(s.pixels()),
+            BufStorage::Dma(_) => None,
+        }
+    }
+    pub fn destroy_protocol(&mut self) {
+        match self {
+            BufStorage::Shm(s) => s.destroy_protocol(),
+            BufStorage::Dma(d) => d.destroy_protocol(),
+        }
+    }
+}
+
+/// Rotation state for one capture buffer. The compositor writes frames
+/// into Free/InFlight buffers; a Ready buffer holds a completed frame
+/// awaiting present(); Attached means the surface is displaying it and
+/// it must not be reused until wl_buffer.release arrives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BufState {
+    Free,
+    InFlight,
+    Ready,
+    Attached,
+}
+
+pub struct CapBuf {
+    pub storage: BufStorage,
+    pub state: BufState,
+}
+
+/// Per-window capture session: protocol objects plus frame state.
+pub struct Capture {
+    pub deps: CaptureDeps,
+    #[allow(dead_code)] // kept alive for the session's lifetime
+    pub source: ExtImageCaptureSourceV1,
+    pub session: ExtImageCopyCaptureSessionV1,
+    /// Rotating capture buffers (allocated once constraints arrive).
+    pub bufs: Vec<CapBuf>,
+    pub buf_w: u32,
+    pub buf_h: u32,
+    /// Constraint accumulation (set by session events in dispatch).
+    pub c_buf_size: Option<(u32, u32)>,
+    pub c_formats: Vec<wayland_client::WEnum<wl_shm::Format>>,
+    /// dma-buf constraints: dev_t of the required DRM device and the
+    /// (format, modifiers) pairs the compositor accepts.
+    pub c_dmabuf_device: Option<u64>,
+    pub c_dmabuf_formats: Vec<(u32, Vec<u64>)>,
+    pub c_done: bool,
+    /// Frame state.
+    pub pending: bool,
+    /// When the in-flight frame was requested (latency measurement).
+    pub req_at: Option<Instant>,
+    pub ready: bool,
+    pub failed: Option<String>,
+    /// In-flight frame proxy (destroyed on respawn; events route by id).
+    pub active_frame: Option<ExtImageCopyCaptureFrameV1>,
+    /// Buffer index the in-flight frame is writing into.
+    pub active_buf: usize,
+    /// Buffer index holding the completed frame ready to present.
+    pub ready_buf: usize,
+}
+
+impl Capture {
+    pub fn new(
+        deps: CaptureDeps,
+        source: ExtImageCaptureSourceV1,
+        session: ExtImageCopyCaptureSessionV1,
+        target_w: f64,
+    ) -> Self {
+        // Ask Umbriel to render this window's capture source at ~1x the
+        // thumbnail size — anything larger is wasted bandwidth since we
+        // downscale in software anyway; older builds ignore the command.
+        if deps.window_w > 0.0 {
+            let scale = (target_w / deps.window_w).clamp(0.05, 0.5);
+            fleetglass::ipc::capture_scale(&deps.window_id, scale as f32);
+        }
+        Self {
+            deps,
+            source,
+            session,
+            bufs: Vec::new(),
+            buf_w: 0,
+            buf_h: 0,
+            c_buf_size: None,
+            c_formats: Vec::new(),
+            c_dmabuf_device: None,
+            c_dmabuf_formats: Vec::new(),
+            c_done: false,
+            pending: false,
+            req_at: None,
+            ready: false,
+            failed: None,
+            active_frame: None,
+            active_buf: usize::MAX,
+            ready_buf: usize::MAX,
+        }
+    }
+
+    /// Queue one frame; returns the frame object so the caller can register
+    /// it for ready/failed routing. None if a frame is in flight or no
+    /// buffer exists yet.
+    pub fn request_frame<D>(&mut self, qh: &QueueHandle<D>) -> Option<ExtImageCopyCaptureFrameV1>
+    where
+        D: Dispatch<ExtImageCopyCaptureFrameV1, ()> + 'static,
+    {
+        // Pick a buffer the compositor is not displaying. Attached buffers
+        // only return to Free on wl_buffer.release, which gives natural
+        // backpressure if the display side falls behind.
+        let bi = self
+            .bufs
+            .iter()
+            .position(|b| b.state == BufState::Free)?;
+        if self.pending {
+            return None;
+        }
+        self.pending = true;
+        self.req_at = Some(Instant::now());
+        self.ready = false;
+        self.failed = None;
+        self.ready_buf = usize::MAX;
+        if std::env::var("PS_DEBUG").is_ok() {
+            eprintln!("[req-frame] {}x{} buf#{bi}", self.buf_w, self.buf_h);
+        }
+        self.bufs[bi].state = BufState::InFlight;
+        self.active_buf = bi;
+        let frame: ExtImageCopyCaptureFrameV1 = self.session.create_frame(qh, ());
+        frame.attach_buffer(self.bufs[bi].storage.buffer());
+        frame.damage_buffer(0, 0, self.buf_w as i32, self.buf_h as i32);
+        frame.capture();
+        self.active_frame = Some(frame.clone());
+        Some(frame)
+    }
+}
+
+/// Write the captured BGRA buffer to a PNG (debug/verification path).
+pub fn save_png(buf: &ShmBuf, w: u32, h: u32, path: &std::path::Path) -> std::io::Result<()> {
+    use std::fs::File;
+    let px = buf.pixels();
+    let stride = w as usize * 4;
+    let file = File::create(path)?;
+    let mut enc = png::Encoder::new(file, w, h);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header()?;
+    let mut rgb = vec![0u8; w as usize * h as usize * 3];
+    for y in 0..h as usize {
+        let src = &px[y * stride..y * stride + stride];
+        let row = &mut rgb[y * w as usize * 3..(y + 1) * w as usize * 3];
+        for x in 0..w as usize {
+            row[x * 3] = src[x * 4 + 2];
+            row[x * 3 + 1] = src[x * 4 + 1];
+            row[x * 3 + 2] = src[x * 4];
+        }
+    }
+    writer.write_image_data(&rgb)?;
+    Ok(writer.finish()?)
+}

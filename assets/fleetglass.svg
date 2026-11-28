@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fleetglass icon — one large EVE-style watcher ship under a scan ring, light theme. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f4f7fb"/>
+      <stop offset="55%" stop-color="#e2e9f2"/>
+      <stop offset="100%" stop-color="#c9d4e4"/>
+    </linearGradient>
+    <linearGradient id="hull" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#d9b45c"/>
+      <stop offset="45%" stop-color="#a97f33"/>
+      <stop offset="100%" stop-color="#5f4a1e"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#5ee39a"/>
+      <stop offset="100%" stop-color="#1d9e58"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#5ee39a" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#1d9e58" stop-opacity="0.55"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="36" fill="url(#bg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="36" fill="none" stroke="#9fb0c6" stroke-width="4"/>
+
+  <!-- scanning reticle behind the ship -->
+  <circle cx="128" cy="128" r="86" fill="none" stroke="url(#ring)" stroke-width="5" stroke-dasharray="220 320" stroke-linecap="round" transform="rotate(-60 128 128)"/>
+  <circle cx="128" cy="128" r="70" fill="none" stroke="#1d9e58" stroke-width="2" opacity="0.35"/>
+
+  <!-- one big ship, nose up -->
+  <g transform="translate(128,140) scale(3.4)">
+    <path d="M0,-34 L10,-8 L26,14 L10,10 L4,22 L-4,22 L-10,10 L-26,14 L-10,-8 Z" fill="url(#hull)"/>
+    <rect x="-3" y="-18" width="6" height="16" rx="2" fill="url(#glass)"/>
+    <rect x="-1.5" y="-26" width="3" height="8" rx="1" fill="#5f4a1e"/>
+  </g>
+</svg>

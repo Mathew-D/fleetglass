@@ -1,0 +1,121 @@
+//! Umbriel IPC client: one-shot request/reply plus a subscribe stream.
+
+use serde_json::{json, Value};
+use std::env;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+pub fn socket_path() -> PathBuf {
+    if let Ok(p) = env::var("UMBRIEL_SOCKET") {
+        return PathBuf::from(p);
+    }
+    let runtime = env::var("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
+    let disp = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
+    PathBuf::from(runtime).join(format!("umbriel-{disp}.sock"))
+}
+
+fn roundtrip(req: &Value) -> Result<Value, String> {
+    let mut s = UnixStream::connect(socket_path()).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .ok();
+    s.write_all(format!("{req}\n").as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(&s)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
+    if let Some(err) = v.get("err") {
+        return Err(err.to_string());
+    }
+    Ok(v.get("ok").cloned().unwrap_or(Value::Null))
+}
+
+pub fn windows() -> Vec<Value> {
+    roundtrip(&json!({"cmd": "windows"}))
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// Raw `outputs` query: connector name, layout position, logical size, scale.
+pub fn outputs() -> Vec<Value> {
+    roundtrip(&json!({"cmd": "outputs"}))
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
+pub fn action(name: &str, fields: &[(&str, Value)]) -> Result<Value, String> {
+    let mut req = json!({"cmd": "action", "action": name});
+    if let Value::Object(map) = &mut req {
+        for (k, v) in fields {
+            map.insert((*k).to_string(), v.clone());
+        }
+    }
+    roundtrip(&req)
+}
+
+pub fn window_focus(id: &str) {
+    let _ = action("window-focus", &[("window", json!(id))]);
+}
+
+#[allow(dead_code)] // wired up with ctrl+click in phase 3
+pub fn window_minimize(id: &str) {
+    let _ = action("window-minimize", &[("window", json!(id))]);
+}
+
+pub fn capture_scale(id: &str, scale: f32) {
+    let _ = roundtrip(&json!({
+        "cmd": "capture-scale",
+        "args": [id, format!("{scale:.3}")],
+    }));
+}
+
+/// Spawn a thread streaming `windows` snapshots; events arrive as `Value`s
+/// on the returned receiver (the `data` payload of each event).
+pub fn subscribe_windows() -> mpsc::Receiver<Vec<Value>> {
+    let (tx, rx) = mpsc::channel();
+    let path = socket_path();
+    thread::spawn(move || {
+        loop {
+            let res = (|| -> Result<(), String> {
+                let mut s = UnixStream::connect(&path).map_err(|e| e.to_string())?;
+                s.write_all(
+                    b"{\"cmd\":\"subscribe\",\"events\":[\"windows\"]}\n",
+                )
+                .map_err(|e| e.to_string())?;
+                let reader = BufReader::new(s.try_clone().map_err(|e| e.to_string())?);
+                for line in reader.lines() {
+                    let line = line.map_err(|e| e.to_string())?;
+                    let msg: Value = match serde_json::from_str(line.trim()) {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    };
+                    if msg.get("event").and_then(|e| e.as_str()) == Some("windows") {
+                        let entries = msg
+                            .get("data")
+                            .and_then(|d| {
+                                d.as_array().cloned().or_else(|| {
+                                    d.get("windows").and_then(|w| w.as_array().cloned())
+                                })
+                            })
+                            .unwrap_or_default();
+                        if tx.send(entries).is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            let _ = res;
+            thread::sleep(Duration::from_secs(2));
+        }
+    });
+    rx
+}

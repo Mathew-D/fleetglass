@@ -1,0 +1,2493 @@
+//! PodSight Rust rewrite — phase 2: layer-shell thumbnail overlays.
+//!
+//! One process, one wayland connection. Umbriel IPC supplies window state;
+//! ext-image-copy-capture supplies pixels; wlr-layer-shell surfaces display
+//! composited thumbnails above fullscreen clients; wl_pointer supplies
+//! drag/click/hover input.
+
+mod capture;
+mod gbm;
+mod protocols;
+mod thumb;
+mod tray;
+
+use fleetglass::ipc as ipc_mod;
+
+use capture::Capture;
+use protocols::ext_foreign_toplevel_handle_v1::{
+    ExtForeignToplevelHandleV1, Event as HandleEvent,
+};
+use protocols::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1;
+use protocols::ext_foreign_toplevel_list_v1::{ExtForeignToplevelListV1, Event as TlEvent};
+use protocols::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
+use protocols::ext_image_copy_capture_frame_v1::{
+    Event as FrameEvent, ExtImageCopyCaptureFrameV1,
+};
+use protocols::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1;
+use protocols::ext_image_copy_capture_session_v1::{
+    Event as SessionEvent, ExtImageCopyCaptureSessionV1,
+};
+use protocols::umbriel_global_shortcuts_manager_v1::UmbrielGlobalShortcutsManagerV1;
+use protocols::umbriel_global_shortcuts_session_v1::{
+    Event as ScEvent, UmbrielGlobalShortcutsSessionV1,
+};
+use protocols::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
+use protocols::wp_viewporter::WpViewporter;
+use protocols::zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1};
+use protocols::zwlr_layer_surface_v1::{
+    Anchor, Event as LayerEvent, KeyboardInteractivity, ZwlrLayerSurfaceV1,
+};
+use serde_json::Value;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{mpsc, OnceLock};
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
+use thumb::{Drag, Thumb, THUMB_H, THUMB_W, ZOOM};
+use wayland_client::backend::ObjectId;
+use wayland_client::event_created_child;
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
+};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+
+// ---------------------------------------------------------------------------
+// Settings (read PodSight's existing config.json for parity)
+// ---------------------------------------------------------------------------
+
+/// Per-tick diagnostics; only emitted when PS_DEBUG is set.
+fn debug_log(args: std::fmt::Arguments) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("PS_DEBUG").is_ok()) {
+        eprintln!("{args}");
+    }
+}
+
+#[derive(Clone)]
+struct Settings {
+    thumb_w: i32,
+    thumb_h: i32,
+    refresh_ms: u64,
+    edge_snap: bool,
+    snap_to_grid: bool,
+    grid_size: i32,
+    zoom_on_hover: bool,
+    zoom_factor: f64,
+    border_color: [u8; 4], // BGRA
+    positions: HashMap<String, (f64, f64)>,
+    /// Connector name ("DP-2") to pin all thumbnails to, or "auto".
+    output_name: String,
+    /// Hide the thumbnail of the focused EVE client.
+    hide_active: bool,
+    /// Draw the character-name label on thumbnails.
+    show_overlay: bool,
+    /// Global client-switching hotkeys via Umbriel shortcuts.
+    hotkeys_enabled: bool,
+    /// Draw the hotkey badge on each thumbnail.
+    show_hotkey_overlay: bool,
+    /// Modifier set for global hotkeys, Umbriel trigger grammar
+    /// (e.g. "CTRL+ALT", "CTRL", "CTRL+SHIFT").
+    hotkey_mods: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            thumb_w: THUMB_W,
+            thumb_h: THUMB_H,
+            refresh_ms: 200,
+            edge_snap: true,
+            snap_to_grid: false,
+            grid_size: 32,
+            zoom_on_hover: false,
+            zoom_factor: ZOOM,
+            border_color: [0x00, 0xff, 0x00, 0xff], // #00FF00 BGRA
+            positions: HashMap::new(),
+            output_name: "auto".to_string(),
+            hide_active: false,
+            show_overlay: true,
+            hotkeys_enabled: true,
+            show_hotkey_overlay: true,
+            hotkey_mods: "CTRL+ALT".to_string(),
+        }
+    }
+}
+
+/// Rebuild the title->position map from live thumbnail state and persist.
+/// Thumb x/y is the source of truth: positions also move on the
+/// focus-change swap, not just on drags, so saving only the dragged
+/// entry would write stale spots for every other thumbnail.
+fn sync_and_save_positions(inner: &mut Inner) {
+    let entries: Vec<(String, f64, f64)> = inner
+        .thumbs
+        .iter()
+        .map(|t| (t.title.clone(), t.x, t.y))
+        .collect();
+    for (title, x, y) in entries {
+        inner.settings.positions.insert(title, (x, y));
+    }
+    if let Some(s) = save_positions(&inner.settings.positions) {
+        inner.cfg_text = s;
+    }
+}
+
+/// Persist thumbnail positions back into PodSight's config.json, preserving
+/// every other key (we only replace the thumbnail_positions object).
+fn save_positions(positions: &HashMap<String, (f64, f64)>) -> Option<String> {
+    let path = fleetglass::config_dir().join("config.json").to_string_lossy().to_string();
+    let mut v: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut pos = serde_json::Map::new();
+    for (k, (x, y)) in positions {
+        pos.insert(k.clone(), serde_json::json!([x.round() as i64, y.round() as i64]));
+    }
+    v["thumbnail_positions"] = Value::Object(pos);
+    if let Ok(s) = serde_json::to_string_pretty(&v) {
+        if std::fs::write(&path, &s).is_ok() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn load_settings() -> Settings {
+    let path = fleetglass::config_dir().join("config.json").to_string_lossy().to_string();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => settings_from_str(&text),
+        Err(_) => Settings::default(),
+    }
+}
+
+fn settings_from_str(text: &str) -> Settings {
+    let mut s = Settings::default();
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return s;
+    };
+    let get = |k: &str| v.get(k);
+    if let Some(x) = get("thumbnail_width").and_then(|v| v.as_i64()) {
+        s.thumb_w = x as i32;
+    }
+    if let Some(x) = get("thumbnail_height").and_then(|v| v.as_i64()) {
+        s.thumb_h = x as i32;
+    }
+    if let Some(x) = get("refresh_fps").and_then(|v| v.as_i64()) {
+        if x > 0 {
+            s.refresh_ms = (1000 / x).max(16) as u64;
+        }
+    }
+    if let Some(b) = get("edge_snap").and_then(|v| v.as_bool()) {
+        s.edge_snap = b;
+    }
+    if let Some(b) = get("snap_to_grid").and_then(|v| v.as_bool()) {
+        s.snap_to_grid = b;
+    }
+    if let Some(x) = get("grid_size").and_then(|v| v.as_i64()) {
+        s.grid_size = x as i32;
+    }
+    if let Some(b) = get("zoom_on_hover").and_then(|v| v.as_bool()) {
+        s.zoom_on_hover = b;
+    }
+    if let Some(x) = get("zoom_factor").and_then(|v| v.as_f64()) {
+        s.zoom_factor = x;
+    }
+    if let Some(c) = get("active_border_color").and_then(|v| v.as_str()) {
+        if let Some(bgra) = hex_to_bgra(c) {
+            s.border_color = bgra;
+        }
+    }
+    if let Some(o) = get("thumbnail_output").and_then(|v| v.as_str()) {
+        s.output_name = o.to_string();
+    }
+    if let Some(b) = get("hide_active_client").and_then(|v| v.as_bool()) {
+        s.hide_active = b;
+    }
+    if let Some(b) = get("show_overlay").and_then(|v| v.as_bool()) {
+        s.show_overlay = b;
+    }
+    if let Some(b) = get("hotkeys_enabled").and_then(|v| v.as_bool()) {
+        s.hotkeys_enabled = b;
+    }
+    if let Some(b) = get("show_hotkey_overlay").and_then(|v| v.as_bool()) {
+        s.show_hotkey_overlay = b;
+    }
+    if let Some(m) = get("hotkey_mods").and_then(|v| v.as_str()) {
+        if !m.is_empty() {
+            s.hotkey_mods = m.to_uppercase();
+        }
+    }
+    if let Some(pos) = get("thumbnail_positions") {
+        if let Value::Object(map) = pos {
+            for (k, val) in map {
+                if let Some(arr) = val.as_array() {
+                    if arr.len() == 2 {
+                        if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                            s.positions.insert(k.clone(), (x, y));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s
+}
+
+fn hex_to_bgra(hex: &str) -> Option<[u8; 4]> {
+    let h = hex.trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some([b, g, r, 255])
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct ClientState {
+    inner: Rc<RefCell<Inner>>,
+}
+
+struct HandleInfo {
+    identifier: Option<String>,
+    title: Option<String>,
+    proxy: ExtForeignToplevelHandleV1,
+}
+
+#[derive(Clone, Default)]
+struct OutputInfo {
+    name: String,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    scale: i32,
+}
+
+#[derive(Clone)]
+struct IpcOutput {
+    name: String,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    scale: f64,
+    enabled: bool,
+}
+
+fn parse_ipc_outputs(entries: &[Value]) -> Vec<IpcOutput> {
+    entries
+        .iter()
+        .filter_map(|o| {
+            let name = o.get("name").and_then(|v| v.as_str())?.to_string();
+            let pos = o.get("position")?;
+            let size = o.get("logical_size")?;
+            Some(IpcOutput {
+                name,
+                x: pos.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                y: pos.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                w: size.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                h: size.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                scale: o.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0),
+                enabled: o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+struct Inner {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    seat: Option<wl_seat::WlSeat>,
+    pointer: Option<wl_pointer::WlPointer>,
+    pointer_got: bool,
+    layer_shell: Option<ZwlrLayerShellV1>,
+    tl: Option<ExtForeignToplevelListV1>,
+    src_mgr: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
+    cap_mgr: Option<ExtImageCopyCaptureManagerV1>,
+    outputs: HashMap<ObjectId, (wl_output::WlOutput, OutputInfo)>,
+    output_order: Vec<ObjectId>,
+    /// Authoritative layout from Umbriel IPC `outputs` (wl_output geometry
+    /// is all zeros on Umbriel).
+    ipc_outputs: Vec<IpcOutput>,
+    /// Spawn/de-overlap changed positions; flushed to config once per tick.
+    positions_dirty: bool,
+    handles: HashMap<ObjectId, HandleInfo>,
+    thumbs: Vec<Thumb>,
+    thumb_by_surface: HashMap<ObjectId, usize>,
+    thumb_by_layer: HashMap<ObjectId, usize>,
+    /// Content (image) layer surfaces -> thumb index. Separate map because
+    /// each thumb owns two layer surfaces.
+    content_layer_to_thumb: HashMap<ObjectId, usize>,
+    viewporter: Option<WpViewporter>,
+    /// zwp_linux_dmabuf_v1 for GPU capture buffers (fallback: wl_shm).
+    dmabuf: Option<ZwpLinuxDmabufV1>,
+    /// Umbriel global-shortcuts manager + our session (hotkeys).
+    sc_mgr: Option<UmbrielGlobalShortcutsManagerV1>,
+    sc_session: Option<UmbrielGlobalShortcutsSessionV1>,
+    /// Monotonic request id for session ops (restore/bind/list).
+    sc_req: u32,
+    /// Shortcut ids fired since the last tick, processed in order.
+    hotkey_actions: Vec<String>,
+    last_hotkey_fire: Option<Instant>,
+    session_to_thumb: HashMap<ObjectId, usize>,
+    frame_to_thumb: HashMap<ObjectId, usize>,
+    pointer_surface: Option<ObjectId>,
+    pointer_btn: Option<(u32, bool)>, // (button, middle)
+    /// Thumb index owning the current drag + whether it was middle-button.
+    drag_thumb: Option<(usize, bool)>,
+    /// Window id of the currently focused EVE client (for border/hide).
+    active_window: Option<String>,
+    /// Window id whose thumbnail is currently hidden (for position swap).
+    hidden_window: Option<String>,
+    /// Last pointer-motion position, in whichever surface's local coords.
+    /// Deltas between consecutive events are physical displacements (all
+    /// surfaces are unscaled), so this survives surface-focus switches.
+    last_ptr: Option<(f64, f64)>,
+    ipc_rx: Option<mpsc::Receiver<Vec<Value>>>,
+    /// Last config.json contents we loaded or wrote ourselves; the watcher
+    /// only reloads when the file differs (our own position saves included).
+    cfg_text: String,
+    /// Tray menu commands (Show/Hide toggle).
+    tray_rx: Option<mpsc::Receiver<tray::TrayCmd>>,
+    /// When true every thumbnail is hidden (tray toggle, session-only).
+    thumbs_hidden: bool,
+    settings: Settings,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            compositor: None,
+            shm: None,
+            seat: None,
+            pointer: None,
+            pointer_got: false,
+            layer_shell: None,
+            tl: None,
+            src_mgr: None,
+            cap_mgr: None,
+            outputs: HashMap::new(),
+            output_order: Vec::new(),
+            ipc_outputs: Vec::new(),
+            positions_dirty: false,
+            handles: HashMap::new(),
+            thumbs: Vec::new(),
+            thumb_by_surface: HashMap::new(),
+            thumb_by_layer: HashMap::new(),
+            content_layer_to_thumb: HashMap::new(),
+            viewporter: None,
+            dmabuf: None,
+            sc_mgr: None,
+            sc_session: None,
+            sc_req: 0,
+            hotkey_actions: Vec::new(),
+            last_hotkey_fire: None,
+            session_to_thumb: HashMap::new(),
+            frame_to_thumb: HashMap::new(),
+            pointer_surface: None,
+            pointer_btn: None,
+            drag_thumb: None,
+            active_window: None,
+            hidden_window: None,
+            last_ptr: None,
+            ipc_rx: None,
+            cfg_text: String::new(),
+            tray_rx: None,
+            thumbs_hidden: false,
+            settings: Settings::default(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch impls
+// ---------------------------------------------------------------------------
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
+    fn event(
+        _state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        qh: &QueueHandle<ClientState>,
+    ) {
+        if let wl_registry::Event::Global {
+            name, interface, version, ..
+        } = event
+        {
+            eprintln!("[global] {interface} v{version} name={name}");
+            match interface.as_str() {
+                "wl_compositor" => {
+                    let o = registry.bind::<wl_compositor::WlCompositor, _, _>(
+                        name,
+                        version.min(6),
+                        qh,
+                        (),
+                    );
+                    _state.inner.borrow_mut().compositor = Some(o);
+                }
+                "wl_shm" => {
+                    let o = registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ());
+                    _state.inner.borrow_mut().shm = Some(o);
+                }
+                "wl_seat" => {
+                    let o = registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ());
+                    _state.inner.borrow_mut().seat = Some(o);
+                }
+                "wl_output" => {
+                    let o = registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
+                    let mut inner = _state.inner.borrow_mut();
+                    inner.outputs.insert(o.id(), (o.clone(), OutputInfo::default()));
+                    inner.output_order.push(o.id());
+                }
+                "zwlr_layer_shell_v1" => {
+                    let o = registry.bind::<ZwlrLayerShellV1, _, _>(name, version.min(5), qh, ());
+                    _state.inner.borrow_mut().layer_shell = Some(o);
+                }
+                "ext_foreign_toplevel_list_v1" => {
+                    let o = registry.bind::<ExtForeignToplevelListV1, _, _>(name, version.min(1), qh, ());
+                    _state.inner.borrow_mut().tl = Some(o);
+                }
+                "ext_foreign_toplevel_image_capture_source_manager_v1" => {
+                    let o = registry.bind::<ExtForeignToplevelImageCaptureSourceManagerV1, _, _>(
+                        name, version.min(1), qh, (),
+                    );
+                    _state.inner.borrow_mut().src_mgr = Some(o);
+                }
+                "ext_image_copy_capture_manager_v1" => {
+                    let o = registry.bind::<ExtImageCopyCaptureManagerV1, _, _>(name, version.min(1), qh, ());
+                    _state.inner.borrow_mut().cap_mgr = Some(o);
+                }
+                "wp_viewporter" => {
+                    let o = registry.bind::<WpViewporter, _, _>(name, version.min(1), qh, ());
+                    _state.inner.borrow_mut().viewporter = Some(o);
+                }
+                "umbriel_global_shortcuts_manager_v1" => {
+                    let o = registry.bind::<UmbrielGlobalShortcutsManagerV1, _, _>(
+                        name, version.min(1), qh, (),
+                    );
+                    _state.inner.borrow_mut().sc_mgr = Some(o);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+macro_rules! noop_dispatch {
+    ($iface:ty, $ev:ty) => {
+        impl Dispatch<$iface, ()> for ClientState {
+            fn event(
+                _: &mut Self,
+                _: &$iface,
+                _: $ev,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<ClientState>,
+            ) {
+            }
+        }
+    };
+}
+
+noop_dispatch!(wl_compositor::WlCompositor, wl_compositor::Event);
+noop_dispatch!(wl_shm::WlShm, wl_shm::Event);
+noop_dispatch!(wl_shm_pool::WlShmPool, wl_shm_pool::Event);
+impl Dispatch<wl_buffer::WlBuffer, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<ClientState>,
+    ) {
+        // A surface-attached capture buffer is displayable again: return
+        // it to the Free pool so the next frame request can reuse it.
+        if !matches!(event, wl_buffer::Event::Release) {
+            return;
+        }
+        let mut inner = state.inner.borrow_mut();
+        'outer: for t in inner.thumbs.iter_mut() {
+            if let Some(cap) = t.capture.as_mut() {
+                for b in cap.bufs.iter_mut() {
+                    if b.storage.buffer().id() == buffer.id() {
+                        if b.state == capture::BufState::Attached {
+                            b.state = capture::BufState::Free;
+                        }
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+}
+noop_dispatch!(wl_surface::WlSurface, wl_surface::Event);
+noop_dispatch!(ExtImageCaptureSourceV1, protocols::ext_image_capture_source_v1::Event);
+noop_dispatch!(
+    ExtForeignToplevelImageCaptureSourceManagerV1,
+    protocols::ext_foreign_toplevel_image_capture_source_manager_v1::Event
+);
+noop_dispatch!(
+    ExtImageCopyCaptureManagerV1,
+    protocols::ext_image_copy_capture_manager_v1::Event
+);
+noop_dispatch!(
+    ZwlrLayerShellV1,
+    protocols::zwlr_layer_shell_v1::Event
+);
+noop_dispatch!(WpViewporter, protocols::wp_viewporter::Event);
+noop_dispatch!(crate::protocols::wp_viewport::WpViewport, protocols::wp_viewport::Event);
+noop_dispatch!(
+    UmbrielGlobalShortcutsManagerV1,
+    protocols::umbriel_global_shortcuts_manager_v1::Event
+);
+noop_dispatch!(
+    ZwpLinuxDmabufV1,
+    protocols::zwp_linux_dmabuf_v1::Event
+);
+noop_dispatch!(
+    protocols::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+    protocols::zwp_linux_buffer_params_v1::Event
+);
+
+impl Dispatch<UmbrielGlobalShortcutsSessionV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        session: &UmbrielGlobalShortcutsSessionV1,
+        event: ScEvent,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<ClientState>,
+    ) {
+        let mut inner = state.inner.borrow_mut();
+        match event {
+            ScEvent::Grant { credential, .. } => {
+                // Compositor-issued credential: persist before the op
+                // completes (protocol requirement), same file the Python
+                // backend used so existing approvals carry over.
+                save_shortcut_credential(&credential);
+                eprintln!("[hotkeys] grant received, credential saved");
+            }
+            ScEvent::Restored { status, .. } => {
+                eprintln!("[hotkeys] restore status={status}");
+                // Whether restore worked or not, stage+bind now: a good
+                // grant skips the approval panel, a bad one falls back.
+                inner.sc_req += 1;
+                let req = inner.sc_req;
+                session.bind(req);
+            }
+            ScEvent::Bound { status, .. } => match status {
+                0 => {
+                    let mods = inner.settings.hotkey_mods.to_lowercase().replace('+', "+");
+                    eprintln!("[hotkeys] bound: {mods}+arrows cycle, {mods}+1-9 direct")
+                }
+                1 => eprintln!("[hotkeys] approval cancelled"),
+                _ => eprintln!("[hotkeys] bind failed (status={status})"),
+            },
+            ScEvent::Activated { id, .. } => {
+                inner.hotkey_actions.push(id);
+            }
+            ScEvent::Closed => {
+                eprintln!("[hotkeys] session closed");
+                inner.sc_session = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<ClientState>,
+    ) {
+        let mut inner = state.inner.borrow_mut();
+        if let Some((_, info)) = inner.outputs.get_mut(&output.id()) {
+            match event {
+                wl_output::Event::Geometry { x, y, .. } => {
+                    info.x = x;
+                    info.y = y;
+                }
+                wl_output::Event::Mode { width, height, .. } => {
+                    if info.w == 0 && width > 0 {
+                        info.w = width;
+                        info.h = height;
+                    }
+                }
+                wl_output::Event::Name { name } => {
+                    info.name = name;
+                }
+                wl_output::Event::Scale { factor } => {
+                    info.scale = factor.max(1);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<ClientState>,
+    ) {
+        if let wl_seat::Event::Capabilities { .. } = event {
+            let mut inner = state.inner.borrow_mut();
+            if !inner.pointer_got {
+                inner.pointer_got = true;
+                inner.pointer = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_region::WlRegion, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _region: &wl_region::WlRegion,
+        _event: wl_region::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<ClientState>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        pointer: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<ClientState>,
+    ) {
+        handle_pointer_event(state, pointer, event, qh);
+    }
+}
+
+impl Dispatch<ExtForeignToplevelListV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _tl: &ExtForeignToplevelListV1,
+        event: TlEvent,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<ClientState>,
+    ) {
+        if let TlEvent::Toplevel { toplevel } = event {
+            state.inner.borrow_mut().handles.insert(
+                toplevel.id(),
+                HandleInfo {
+                    identifier: None,
+                    title: None,
+                    proxy: toplevel,
+                },
+            );
+        }
+    }
+
+    event_created_child!(
+        ClientState,
+        ExtForeignToplevelListV1,
+        [
+            protocols::ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE
+                => (ExtForeignToplevelHandleV1, ()),
+        ]
+    );
+}
+
+impl Dispatch<ExtForeignToplevelHandleV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        handle: &ExtForeignToplevelHandleV1,
+        event: HandleEvent,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<ClientState>,
+    ) {
+        let mut inner = state.inner.borrow_mut();
+        match event {
+            HandleEvent::Identifier { identifier } => {
+                if let Some(h) = inner.handles.get_mut(&handle.id()) {
+                    h.identifier = Some(identifier);
+                }
+            }
+            HandleEvent::Title { title } => {
+                if let Some(h) = inner.handles.get_mut(&handle.id()) {
+                    h.title = Some(title);
+                }
+            }
+            HandleEvent::Closed {} => {
+                inner.handles.remove(&handle.id());
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        session: &ExtImageCopyCaptureSessionV1,
+        event: SessionEvent,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<ClientState>,
+    ) {
+        let mut inner = state.inner.borrow_mut();
+        let Some(&idx) = inner.session_to_thumb.get(&session.id()) else {
+            return;
+        };
+        let Some(t) = inner.thumbs.get_mut(idx) else { return };
+        let Some(cap) = t.capture.as_mut() else { return };
+        match event {
+            SessionEvent::BufferSize { width, height } => {
+                cap.c_buf_size = Some((width, height));
+            }
+            SessionEvent::ShmFormat { format } => {
+                cap.c_formats.push(format);
+            }
+            SessionEvent::DmabufDevice { device } => {
+                // dev_t marshalled as a native-endian u64 byte array.
+                if device.len() >= 8 {
+                    cap.c_dmabuf_device =
+                        Some(u64::from_ne_bytes(device[..8].try_into().unwrap()));
+                }
+            }
+            SessionEvent::DmabufFormat { format, modifiers } => {
+                // modifiers arrive as a packed native-endian u64 array.
+                let mods: Vec<u64> = modifiers
+                    .chunks_exact(8)
+                    .map(|c| u64::from_ne_bytes(c.try_into().unwrap()))
+                    .collect();
+                cap.c_dmabuf_formats.push((format, mods));
+            }
+            SessionEvent::Done {} => {
+                cap.c_done = true;
+                eprintln!("[cap] constraints done thumb {idx}: buf_size={:?} formats={}", cap.c_buf_size, cap.c_formats.len());
+            }
+            SessionEvent::Stopped {} => {
+                eprintln!("[cap] session stopped");
+            }
+        }
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        frame: &ExtImageCopyCaptureFrameV1,
+        event: FrameEvent,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<ClientState>,
+    ) {
+        // transform/damage/presentation_time arrive before the terminal
+        // ready/failed; only those two end the frame's lifecycle.
+        let terminal = matches!(event, FrameEvent::Ready {} | FrameEvent::Failed { .. });
+        if !terminal {
+            return;
+        }
+        let mut inner = state.inner.borrow_mut();
+        let Some(idx) = inner.frame_to_thumb.remove(&frame.id()) else {
+            return;
+        };
+        if let Some(t) = inner.thumbs.get_mut(idx) {
+            if let Some(cap) = t.capture.as_mut() {
+                cap.pending = false;
+                cap.active_frame = None;
+                match event {
+                    FrameEvent::Ready {} => {
+                        cap.ready = true;
+                        cap.ready_buf = cap.active_buf;
+                        if cap.active_buf != usize::MAX
+                            && cap.active_buf < cap.bufs.len()
+                        {
+                            cap.bufs[cap.active_buf].state = capture::BufState::Ready;
+                        }
+                        if let Some(at) = cap.req_at.take() {
+                            if std::env::var("PS_DEBUG_LAT").is_ok() {
+                                eprintln!("[lat] thumb {idx}: {:.1}ms", at.elapsed().as_secs_f64() * 1000.0);
+                            }
+                        }
+                    }
+                    FrameEvent::Failed { reason } => {
+                        if cap.active_buf != usize::MAX && cap.active_buf < cap.bufs.len() {
+                            cap.bufs[cap.active_buf].state = capture::BufState::Free;
+                        }
+                        cap.failed = Some(format!("{reason:?}"));
+                        eprintln!("[frame] FAILED thumb {idx}: {reason:?}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        frame.destroy();
+    }
+}
+
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        layer: &ZwlrLayerSurfaceV1,
+        event: LayerEvent,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<ClientState>,
+    ) {
+        let mut inner = state.inner.borrow_mut();
+        let is_content = inner.content_layer_to_thumb.contains_key(&layer.id());
+        let layer_idx = if is_content {
+            inner.content_layer_to_thumb.get(&layer.id())
+        } else {
+            inner.thumb_by_layer.get(&layer.id())
+        };
+        let Some(&idx) = layer_idx else {
+            return;
+        };
+        if let Some(t) = inner.thumbs.get_mut(idx) {
+            match event {
+                LayerEvent::Configure { serial, .. } => {
+                    // Ack immediately: deferring to the tick loop races
+                    // newer configures and wlroots kills the client with
+                    // "wrong configure serial".
+                    layer.ack_configure(serial);
+                    if is_content {
+                        t.content_mapped = true;
+                    } else {
+                        t.mapped = true;
+                    }
+                }
+                LayerEvent::Closed {} => {
+                    if is_content {
+                        t.content_mapped = false;
+                    } else {
+                        t.mapped = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pointer input
+// ---------------------------------------------------------------------------
+
+fn handle_pointer_event(state: &mut ClientState, _pointer: &wl_pointer::WlPointer, event: wl_pointer::Event, qh: &QueueHandle<ClientState>) {
+    let mut inner = state.inner.borrow_mut();
+    match &event {
+        wl_pointer::Event::Enter { surface, surface_x, surface_y, .. } => {
+            inner.pointer_surface = Some(surface.id());
+            inner.last_ptr = Some((*surface_x, *surface_y));
+            let idx = inner.thumb_by_surface.get(&surface.id()).copied();
+            debug_log(format_args!(
+                "[ptr] enter -> {}",
+                idx.map(|i| inner.thumbs[i].title.as_str()).unwrap_or("?")
+            ));
+            if let Some(i) = idx {
+                if let Some(t) = inner.thumbs.get_mut(i) {
+                    t.pointer_in = true;
+                    t.hover = true;
+                    t.hover_leave_at = None;
+                }
+            }
+        }
+        wl_pointer::Event::Leave { .. } => {
+            debug_log(format_args!("[ptr] leave"));
+            inner.pointer_surface = None;
+            // NOTE: pointer_btn and drag_thumb intentionally survive leave.
+            // Umbriel keeps the implicit grab at client level: during a drag
+            // the focused surface keeps switching (leave/enter pairs), and
+            // the drag must continue on the thumb that was pressed.
+            for t in inner.thumbs.iter_mut() {
+                if t.pointer_in {
+                    t.pointer_in = false;
+                    t.hover = false;
+                    t.hover_leave_at = Some(Instant::now());
+                }
+            }
+        }
+        wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+            let cur = (*surface_x, *surface_y);
+            let delta = inner.last_ptr.map(|p| (cur.0 - p.0, cur.1 - p.1));
+            inner.last_ptr = Some(cur);
+            let Some((dx, dy)) = delta else { return };
+            // An in-progress drag owns the motion; otherwise it is hover-only.
+            let target = if inner.pointer_btn.is_some() {
+                inner.drag_thumb.map(|(i, _)| i)
+            } else {
+                None
+            }
+            .or_else(|| {
+                inner
+                    .pointer_surface
+                    .as_ref()
+                    .and_then(|id| inner.thumb_by_surface.get(id).copied())
+            });
+            let Some(i) = target else { return };
+            let grid = if inner.settings.snap_to_grid {
+                inner.settings.grid_size
+            } else {
+                0
+            };
+            let edge_snap = inner.settings.edge_snap;
+            let rects: Vec<(f64, f64, f64, f64)> = inner
+                .thumbs
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, o)| (o.x, o.y, o.w as f64, o.h as f64))
+                .collect();
+            let btn_down = inner.pointer_btn.is_some();
+            let (tw, th) = {
+                let t = &inner.thumbs[i];
+                (t.w, t.h)
+            };
+            let mut drag_just_started = false;
+            {
+                let t = &mut inner.thumbs[i];
+                if let Some(d) = t.drag.as_mut() {
+                    d.dist += (dx * dx + dy * dy).sqrt();
+                    if btn_down && d.dist > 4.0 && !d.active {
+                        d.active = true;
+                        drag_just_started = true;
+                    }
+                    if d.active {
+                        d.rx += dx;
+                        d.ry += dy;
+                        let (sx, sy) = Thumb::snap_pos(tw, th, d.rx, d.ry, &rects, grid, edge_snap);
+                        t.set_pos(sx, sy);
+                    }
+                }
+            }
+            if drag_just_started {
+                let title = inner.thumbs[i].title.clone();
+                debug_log(format_args!("[ptr] drag start {title}"));
+            }
+        }
+        wl_pointer::Event::Button { button, state: btn_state, .. } => {
+            use wayland_client::WEnum;
+            let button = *button;
+            let pressed = matches!(btn_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
+            if pressed {
+                let idx = inner
+                    .pointer_surface
+                    .as_ref()
+                    .and_then(|id| inner.thumb_by_surface.get(id).copied());
+                if let Some(i) = idx {
+                    let middle = button == 0x112; // BTN_MIDDLE
+                    inner.pointer_btn = Some((button, middle));
+                    inner.drag_thumb = Some((i, middle));
+                    debug_log(format_args!("[ptr] press btn={button:#x} -> {}", inner.thumbs[i].title));
+                    if !middle {
+                        if let Some(c) = inner.compositor.clone() {
+                            inner.thumbs[i].arm_drag_input(&c, qh);
+                        }
+                    }
+                    let t = &mut inner.thumbs[i];
+                    t.drag = Some(Drag {
+                        active: false,
+                        dist: 0.0,
+                        rx: t.x,
+                        ry: t.y,
+                    });
+                }
+            } else {
+                // Release: finalize whichever thumb owns the drag, regardless
+                // of which surface the pointer is over now.
+                inner.pointer_btn = None;
+                if let Some((di, middle)) = inner.drag_thumb.take() {
+                    let mut moved_pos = None;
+                    if let Some(t) = inner.thumbs.get_mut(di) {
+                        t.disarm_drag_input();
+                        let was_drag = t.drag.take().map(|d| d.active).unwrap_or(false);
+                        if was_drag {
+                            moved_pos = Some((t.title.clone(), t.x, t.y));
+                        } else if middle {
+                            t.pinned = !t.pinned;
+                        } else {
+                            ipc_mod::window_focus(&t.window_id);
+                        }
+                    }
+                    if moved_pos.is_some() {
+                        sync_and_save_positions(&mut inner);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thumb lifecycle
+// ---------------------------------------------------------------------------
+
+fn is_eve_title(title: &str) -> bool {
+    title.starts_with("EVE - ")
+}
+
+/// Resolve the wl_output proxy + layout geometry for a thumbnail position.
+/// Geometry comes from the IPC `outputs` table (matched by connector name);
+/// `thumbnail_output` in config forces a specific connector.
+fn pick_output(inner: &Inner, x: f64, y: f64) -> Option<(wl_output::WlOutput, IpcOutput)> {
+    let wanted = if inner.settings.output_name == "auto" {
+        None
+    } else {
+        Some(inner.settings.output_name.as_str())
+    };
+    let enabled: Vec<&IpcOutput> = inner.ipc_outputs.iter().filter(|o| o.enabled).collect();
+    let chosen = if let Some(name) = wanted {
+        enabled.iter().find(|o| o.name == name).copied()
+    } else {
+        enabled
+            .iter()
+            .find(|o| x >= o.x && x < o.x + o.w && y >= o.y && y < o.y + o.h)
+            .copied()
+            .or_else(|| {
+                // Position outside every output (stale layout, monitor
+                // change): pick the output whose rect is nearest rather
+                // than blindly the largest, so thumbnails land where the
+                // user last had them.
+                fn dist2(o: &IpcOutput, x: f64, y: f64) -> f64 {
+                    let dx = if x < o.x { o.x - x } else if x > o.x + o.w { x - (o.x + o.w) } else { 0.0 };
+                    let dy = if y < o.y { o.y - y } else if y > o.y + o.h { y - (o.y + o.h) } else { 0.0 };
+                    dx * dx + dy * dy
+                }
+                enabled
+                    .iter()
+                    .min_by(|a, b| {
+                        dist2(a, x, y).partial_cmp(&dist2(b, x, y)).unwrap()
+                    })
+                    .copied()
+            })
+    }?;
+    let proxy = inner
+        .outputs
+        .values()
+        .find(|(_, info)| info.name == chosen.name)
+        .map(|(p, _)| p.clone())?;
+    Some((proxy, chosen.clone()))
+}
+
+fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value) {
+    let mut inner = state.inner.borrow_mut();
+    let wid = entry
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if wid.is_empty() || inner.thumbs.iter().any(|t| t.window_id == wid) {
+        return;
+    }
+    let title = entry
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if !is_eve_title(&title) {
+        return;
+    }
+    let (Some(compositor), Some(shm), Some(layer_shell), Some(src_mgr), Some(cap_mgr)) = (
+        inner.compositor.clone(),
+        inner.shm.clone(),
+        inner.layer_shell.clone(),
+        inner.src_mgr.clone(),
+        inner.cap_mgr.clone(),
+    ) else {
+        eprintln!("[spawn] missing globals for {wid}");
+        return;
+    };
+    let Some(handle) = inner
+        .handles
+        .values()
+        .find(|h| h.identifier.as_deref() == Some(wid.as_str()))
+        .map(|h| h.proxy.clone())
+    else {
+        eprintln!("[spawn] no handle for {wid} '{title}'");
+        return;
+    };
+
+    let idx = inner.thumbs.len();
+    // Positions are keyed by window title in PodSight's config.json.
+    // Positions are used exactly as saved — overlapping layouts are the
+    // user's choice (Python behaved the same); only the fallback grid for
+    // never-positioned windows is pre-spaced.
+    let (sx, sy) = inner
+        .settings
+        .positions
+        .get(&title)
+        .copied()
+        .unwrap_or_else(|| {
+            let n = inner.thumbs.len() as f64;
+            (100.0 + (n % 4.0) * (inner.settings.thumb_w as f64 + 16.0),
+             100.0 + (n / 4.0).floor() * (inner.settings.thumb_h as f64 + 16.0))
+        });
+    let Some((output, out_geo)) = pick_output(&inner, sx, sy) else {
+        eprintln!("[spawn] no output for {wid}");
+        return;
+    };
+    // Saved positions can be off-output (old layouts, monitor changes);
+    // pull them back inside so the thumbnail is never spawned invisible.
+    let sx = sx.clamp(
+        out_geo.x,
+        out_geo.x + (out_geo.w as i32 - inner.settings.thumb_w).max(0) as f64,
+    );
+    let sy = sy.clamp(
+        out_geo.y,
+        out_geo.y + (out_geo.h as i32 - inner.settings.thumb_h).max(0) as f64,
+    );
+    let scale = out_geo.scale.round().max(1.0) as i32;
+    let w = inner.settings.thumb_w;
+    let h = inner.settings.thumb_h;
+
+    // Content+chrome pairs are created adjacently on the same layer, so
+    // same-layer creation order keeps each thumbnail's chrome directly
+    // above its own image (and whole thumbs stack by spawn order).
+    let content_surface = compositor.create_surface(qh, ());
+    let content_layer = layer_shell.get_layer_surface(
+        &content_surface,
+        Some(&output),
+        Layer::Overlay,
+        "fleetglass".to_string(),
+        qh,
+        (),
+    );
+    content_layer.set_anchor(Anchor::Top | Anchor::Left);
+    content_layer.set_exclusive_zone(-1);
+    content_layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    let content_viewport = inner.viewporter.as_ref().map(|vp| vp.get_viewport(&content_surface, qh, ()));
+    {
+        let empty = compositor.create_region(qh, ());
+        content_surface.set_input_region(Some(&empty));
+    }
+
+    let surface = compositor.create_surface(qh, ());
+    if scale > 1 {
+        surface.set_buffer_scale(scale);
+    }
+    let layer = layer_shell.get_layer_surface(
+        &surface,
+        Some(&output),
+        Layer::Overlay,
+        "fleetglass".to_string(),
+        qh,
+        (),
+    );
+
+    let disp_w = w * scale;
+    let disp_h = h * scale;
+    layer.set_size(w as u32, h as u32);
+    layer.set_anchor(Anchor::Top | Anchor::Left);
+    layer.set_exclusive_zone(-1);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    let lx = ((sx - out_geo.x) as i32).clamp(0, out_geo.w as i32);
+    let ly = ((sy - out_geo.y) as i32).clamp(0, out_geo.h as i32);
+    layer.set_margin(ly, 0, 0, lx);
+    content_layer.set_margin(ly, 0, 0, lx);
+    content_layer.set_size(w as u32, h as u32);
+    surface.commit();
+    content_surface.commit();
+
+    // Capture session for this window.
+    let source = src_mgr.create_source(&handle, qh, ());
+    let session = cap_mgr.create_session(
+        &source,
+        protocols::ext_image_copy_capture_manager_v1::Options::empty(),
+        qh,
+        (),
+    );
+    let win_w = entry.get("w").and_then(|v| v.as_i64()).unwrap_or(0) as f64;
+    let cap = Capture::new(
+        capture::CaptureDeps {
+            src_mgr: src_mgr.clone(),
+            cap_mgr: cap_mgr.clone(),
+            handle: handle.clone(),
+            window_id: wid.clone(),
+            window_w: win_w,
+        },
+        source.clone(),
+        session.clone(),
+        w as f64,
+    );
+
+    inner.session_to_thumb.insert(session.id(), idx);
+
+    let t = Thumb {
+        window_id: wid.clone(),
+        title,
+        x: sx,
+        y: sy,
+        w,
+        h,
+        base_w: w,
+        base_h: h,
+        pinned: false,
+        minimized: false,
+        active: false,
+        hover: false,
+        hover_leave_at: None,
+        content_surface: content_surface.clone(),
+        content_layer: content_layer.clone(),
+        content_layer_id: content_layer.id(),
+        content_mapped: false,
+        content_viewport,
+        img_x: 0,
+        img_y: 0,
+        img_w: w,
+        img_h: h,
+        chrome_key: None,
+        img_dirty: false,
+        surface: surface.clone(),
+        surface_id: surface.id(),
+        layer: layer.clone(),
+        layer_id: layer.id(),
+        mapped: false,
+        buf_scale: scale,
+        display: capture::make_shm_buf(&shm, disp_w as u32, disp_h as u32, wl_shm::Format::Argb8888, qh),
+        disp_w,
+        disp_h,
+        out_origin: (out_geo.x as i32, out_geo.y as i32),
+        out_size: (out_geo.w as i32, out_geo.h as i32),
+        capture: Some(cap),
+        drag: None,
+        pointer_in: false,
+        present_logged: false,
+        border_color: inner.settings.border_color,
+        show_label: inner.settings.show_overlay,
+        hotkey: String::new(),
+        hotkey_label: None,
+        hotkey_key: String::new(),
+        label: None,
+        label_key: String::new(),
+        hidden: false,
+        hide_buf: None,
+        input_region: None,
+        drag_region: None,
+        unchanged_streak: 0,
+        next_req: Instant::now() + Duration::from_millis(((idx * 25) % 100) as u64),
+        jitter_state: 0x9e3779b97f4a7c15u64.wrapping_add(idx as u64),
+        last_frame: None,
+    };
+    inner.thumb_by_surface.insert(surface.id(), idx);
+    inner.thumb_by_layer.insert(layer.id(), idx);
+    inner.content_layer_to_thumb.insert(content_layer.id(), idx);
+    inner.thumbs.push(t);
+    inner.positions_dirty = true;
+    eprintln!("[spawn] {} '{}' at {sx},{sy} {w}x{h}", wid, entry.get("title").and_then(|v| v.as_str()).unwrap_or(""));
+}
+
+/// Recreate one thumbnail's capture session at a new target width.
+/// capture-scale is per-window and buffer_size is fixed at session
+/// creation, so a thumbnail-size change requires a fresh session+buffer.
+#[allow(dead_code)] // invoked by the phase-3 settings dialog
+/// Record the capture buffer backend for the settings dialog, which is a
+/// separate process and cannot see runtime state otherwise.
+fn write_capture_status(backend: &str) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = fleetglass::config_dir().join("capture-status.json");
+    let _ = std::fs::write(
+        path,
+        format!("{{\"backend\":\"{backend}\",\"ts\":{secs}}}"),
+    );
+}
+
+fn respawn_capture(inner: &mut Inner, idx: usize, target_w: f64, qh: &QueueHandle<ClientState>) {
+    let Some(deps) = inner
+        .thumbs
+        .get(idx)
+        .and_then(|t| t.capture.as_ref())
+        .map(|c| c.deps.clone())
+    else {
+        return;
+    };
+    if deps.window_w > 0.0 {
+        let scale = (target_w / deps.window_w).clamp(0.05, 0.5);
+        ipc_mod::capture_scale(&deps.window_id, scale as f32);
+    }
+    let Some(t) = inner.thumbs.get_mut(idx) else { return };
+    t.img_dirty = true;
+    t.chrome_key = None;
+    let Some(cap) = t.capture.as_mut() else { return };
+    if let Some(f) = cap.active_frame.take() {
+        let fid = f.id();
+        f.destroy();
+        inner.frame_to_thumb.remove(&fid);
+    }
+    let old_session = cap.session.id();
+    cap.session.destroy();
+    cap.source.destroy();
+    for mut b in cap.bufs.drain(..) {
+        b.storage.destroy_protocol();
+    }
+    cap.buf_w = 0;
+    cap.buf_h = 0;
+    cap.c_buf_size = None;
+    cap.c_formats.clear();
+    cap.c_dmabuf_device = None;
+    cap.c_dmabuf_formats.clear();
+    cap.c_done = false;
+    cap.pending = false;
+    cap.ready = false;
+    cap.failed = None;
+    cap.req_at = None;
+    cap.active_buf = usize::MAX;
+    cap.ready_buf = usize::MAX;
+    let source = deps.src_mgr.create_source(&deps.handle, qh, ());
+    let session = deps.cap_mgr.create_session(
+        &source,
+        protocols::ext_image_copy_capture_manager_v1::Options::empty(),
+        qh,
+        (),
+    );
+    cap.source = source;
+    cap.session = session.clone();
+    inner.session_to_thumb.remove(&old_session);
+    inner.session_to_thumb.insert(session.id(), idx);
+}
+
+/// Apply a new global thumbnail size: resize layer surfaces and respawn
+/// every capture session at the matching capture scale. Called by the
+/// phase-3 settings dialog when thumbnail_width/height change.
+#[allow(dead_code)]
+fn resize_thumbs(inner: &mut Inner, w: i32, h: i32, qh: &QueueHandle<ClientState>) {
+    inner.settings.thumb_w = w;
+    inner.settings.thumb_h = h;
+    let shm = inner.shm.clone();
+    let n = inner.thumbs.len();
+    for i in 0..n {
+        if let (Some(t), Some(shm)) = (inner.thumbs.get_mut(i), shm.clone()) {
+            t.base_w = w;
+            t.base_h = h;
+            t.set_size(w, h, qh, &shm);
+        }
+        respawn_capture(inner, i, w as f64, qh);
+    }
+}
+
+/// Layer surfaces are bound to their wl_output at creation, so switching
+/// `thumbnail_output` means destroying every thumbnail and respawning on
+/// the new output. Each thumb keeps its position relative to its old
+/// output's origin so the layout survives the move.
+fn respawn_thumbs_for_output(inner: &mut Inner) {
+    let enabled: Vec<IpcOutput> = inner.ipc_outputs.iter().filter(|o| o.enabled).cloned().collect();
+    if enabled.is_empty() {
+        return;
+    }
+    let wanted = inner.settings.output_name.clone();
+    let target = if wanted == "auto" {
+        // "auto" re-derives the output from each thumb's position; nothing
+        // to move explicitly, but positions may now sit on a different
+        // output — leave them and let pick_output re-place on respawn.
+        None
+    } else {
+        enabled.iter().find(|o| o.name == wanted).cloned()
+    };
+    // Shift every thumb by (new origin - old containing origin).
+    if let Some(dst) = &target {
+        for t in inner.thumbs.iter_mut() {
+            let old = enabled
+                .iter()
+                .find(|o| t.x >= o.x && t.x < o.x + o.w && t.y >= o.y && t.y < o.y + o.h)
+                .or_else(|| {
+                    enabled
+                        .iter()
+                        .min_by(|a, b| {
+                            let da = (t.x - (a.x + a.w / 2.0)).powi(2) + (t.y - (a.y + a.h / 2.0)).powi(2);
+                            let db = (t.x - (b.x + b.w / 2.0)).powi(2) + (t.y - (b.y + b.h / 2.0)).powi(2);
+                            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                });
+            if let Some(old) = old {
+                let title = t.title.clone();
+                let nx = t.x - old.x + dst.x;
+                let ny = t.y - old.y + dst.y;
+                t.x = nx;
+                t.y = ny;
+                inner.settings.positions.insert(title, (nx, ny));
+            }
+        }
+    }
+    // Tear down every thumb: surfaces, viewports, regions, capture session.
+    for mut t in inner.thumbs.drain(..) {
+        if let Some(mut cap) = t.capture.take() {
+            if let Some(f) = cap.active_frame.take() {
+                let fid = f.id();
+                f.destroy();
+                inner.frame_to_thumb.remove(&fid);
+            }
+            cap.session.destroy();
+            cap.source.destroy();
+            for mut b in cap.bufs.drain(..) {
+                b.storage.destroy_protocol();
+            }
+            inner.session_to_thumb.remove(&cap.session.id());
+        }
+        // Role objects must die before their wl_surface: the viewport and
+        // both layer surfaces are roles; destroying a surface first is a
+        // protocol error that kills the client.
+        if let Some(vp) = t.content_viewport.take() {
+            vp.destroy();
+        }
+        t.content_layer.destroy();
+        t.layer.destroy();
+        if let Some(r) = t.input_region.take() {
+            r.destroy();
+        }
+        if let Some(r) = t.drag_region.take() {
+            r.destroy();
+        }
+        t.content_surface.destroy();
+        t.surface.destroy();
+        eprintln!("[respawn] {}", t.window_id);
+    }
+    inner.thumb_by_surface.clear();
+    inner.thumb_by_layer.clear();
+    inner.content_layer_to_thumb.clear();
+    inner.session_to_thumb.clear();
+    inner.frame_to_thumb.clear();
+    inner.hidden_window = None;
+    inner.active_window = None;
+    inner.positions_dirty = true;
+}
+
+fn apply_windows_snapshot(state: &ClientState, qh: &QueueHandle<ClientState>, windows: &[Value]) {
+    let live: Vec<String> = windows
+        .iter()
+        .filter_map(|w| w.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .filter(|id| {
+            windows
+                .iter()
+                .find(|w| w.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+                .and_then(|w| w.get("title").and_then(|v| v.as_str()))
+                .map(is_eve_title)
+                .unwrap_or(false)
+        })
+        .collect();
+    // Remove thumbs whose windows vanished.
+    let mut inner = state.inner.borrow_mut();
+    let gone: Vec<usize> = inner
+        .thumbs
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !live.contains(&t.window_id))
+        .map(|(i, _)| i)
+        .collect();
+    for i in gone.into_iter().rev() {
+        let mut t = inner.thumbs.remove(i);
+        inner.thumb_by_surface.remove(&t.surface_id);
+        inner.thumb_by_layer.remove(&t.layer_id);
+        inner.content_layer_to_thumb.remove(&t.content_layer_id);
+        // Role objects before surfaces (same ordering rule as respawn).
+        if let Some(vp) = t.content_viewport.take() {
+            vp.destroy();
+        }
+        t.content_layer.destroy();
+        t.layer.destroy();
+        if let Some(r) = t.input_region.take() {
+            r.destroy();
+        }
+        if let Some(r) = t.drag_region.take() {
+            r.destroy();
+        }
+        t.content_surface.destroy();
+        t.surface.destroy();
+        eprintln!("[remove] {}", t.window_id);
+    }
+    // Reindex maps after removal.
+    let (mut surf_ins, mut lay_ins, mut cont_ins, mut sess_ins) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (i, t) in inner.thumbs.iter().enumerate() {
+        surf_ins.push((t.surface_id.clone(), i));
+        lay_ins.push((t.layer_id.clone(), i));
+        cont_ins.push((t.content_layer_id.clone(), i));
+        if let Some(c) = &t.capture {
+            sess_ins.push((c.session.id(), i));
+        }
+    }
+    inner.thumb_by_surface = surf_ins.into_iter().collect();
+    inner.thumb_by_layer = lay_ins.into_iter().collect();
+    inner.content_layer_to_thumb = cont_ins.into_iter().collect();
+    inner.session_to_thumb = sess_ins.into_iter().collect();
+    // Track the focused EVE client for border + hide_active_client.
+    let active_id = windows
+        .iter()
+        .filter(|w| {
+            w.get("title")
+                .and_then(|v| v.as_str())
+                .map(is_eve_title)
+                .unwrap_or(false)
+        })
+        .find(|w| {
+            w.get("active").and_then(|v| v.as_bool()).unwrap_or(false)
+                || w.get("focused").and_then(|v| v.as_bool()).unwrap_or(false)
+        })
+        .and_then(|w| w.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()));
+    inner.active_window = active_id.clone();
+    for w in windows {
+        if let Some(id) = w.get("id").and_then(|v| v.as_str()) {
+            if let Some(t) = inner.thumbs.iter_mut().find(|t| t.window_id == id) {
+                t.minimized = w.get("minimized").and_then(|v| v.as_bool()).unwrap_or(false);
+            }
+        }
+    }
+    update_focus_state(&mut inner, active_id, qh);
+    drop(inner);
+    // Spawn new ones (spawn_thumb re-borrows).
+    for w in windows {
+        spawn_thumb(state, qh, w);
+    }
+    // New thumbs need focus state applied too.
+    let active = state.inner.borrow().active_window.clone();
+    let mut inner = state.inner.borrow_mut();
+    update_focus_state(&mut inner, active, qh);
+}
+
+/// Apply active-border + hide_active_client state to all thumbnails.
+/// When the hidden client changes, the old and new hidden thumbs swap
+/// positions first so the gap stays put (matches Python behavior).
+fn update_focus_state(inner: &mut Inner, active_id: Option<String>, qh: &QueueHandle<ClientState>) {
+    let (shm, compositor) = match (&inner.shm, &inner.compositor) {
+        (Some(s), Some(c)) => (s.clone(), c.clone()),
+        _ => return,
+    };
+    let hide_active = inner.settings.hide_active;
+    let new_hidden = if hide_active { active_id.clone() } else { None };
+    if inner.hidden_window != new_hidden {
+        if let (Some(old_id), Some(new_id)) = (inner.hidden_window.clone(), new_hidden.clone()) {
+            let oi = inner.thumbs.iter().position(|t| t.window_id == old_id);
+            let ni = inner.thumbs.iter().position(|t| t.window_id == new_id);
+            if let (Some(oi), Some(ni)) = (oi, ni) {
+                let (ox, oy) = (inner.thumbs[oi].x, inner.thumbs[oi].y);
+                let (nx, ny) = (inner.thumbs[ni].x, inner.thumbs[ni].y);
+                if !inner.thumbs[oi].pinned && !inner.thumbs[ni].pinned {
+                    inner.thumbs[oi].set_pos(nx, ny);
+                    inner.thumbs[ni].set_pos(ox, oy);
+                    sync_and_save_positions(inner);
+                }
+            }
+        }
+        inner.hidden_window = new_hidden.clone();
+    }
+    for t in inner.thumbs.iter_mut() {
+        t.active = Some(&t.window_id) == active_id.as_ref();
+        let want_hidden = inner.thumbs_hidden
+            || new_hidden.as_ref() == Some(&t.window_id);
+        t.set_hidden(want_hidden, &shm, &compositor, qh);
+    }
+}
+
+/// Bind every advertised global we care about. The initial `global` events
+/// are swallowed by registry_queue_init's roundtrip (recorded in
+/// GlobalListContents but not forwarded to Dispatch), so we enumerate the
+/// list ourselves; late announcements still arrive via Dispatch<WlRegistry>.
+fn bind_initial_globals(
+    globals: &wayland_client::globals::GlobalList,
+    qh: &QueueHandle<ClientState>,
+    inner: &mut Inner,
+) {
+    let registry = globals.registry();
+    for g in globals.contents().clone_list() {
+        eprintln!("[global] {} v{} name={}", g.interface, g.version, g.name);
+        match g.interface.as_str() {
+            "wl_compositor" if inner.compositor.is_none() => {
+                inner.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                    g.name, g.version.min(6), qh, (),
+                ));
+            }
+            "wl_shm" if inner.shm.is_none() => {
+                inner.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(g.name, g.version.min(1), qh, ()));
+            }
+            "wl_seat" if inner.seat.is_none() => {
+                inner.seat = Some(registry.bind::<wl_seat::WlSeat, _, _>(g.name, g.version.min(7), qh, ()));
+            }
+            "wl_output" => {
+                let o = registry.bind::<wl_output::WlOutput, _, _>(g.name, g.version.min(4), qh, ());
+                inner.outputs.insert(o.id(), (o.clone(), OutputInfo::default()));
+                inner.output_order.push(o.id());
+            }
+            "zwlr_layer_shell_v1" if inner.layer_shell.is_none() => {
+                inner.layer_shell = Some(registry.bind::<ZwlrLayerShellV1, _, _>(g.name, g.version.min(5), qh, ()));
+            }
+            "ext_foreign_toplevel_list_v1" if inner.tl.is_none() => {
+                inner.tl = Some(registry.bind::<ExtForeignToplevelListV1, _, _>(g.name, g.version.min(1), qh, ()));
+            }
+            "ext_foreign_toplevel_image_capture_source_manager_v1" if inner.src_mgr.is_none() => {
+                inner.src_mgr = Some(registry.bind::<ExtForeignToplevelImageCaptureSourceManagerV1, _, _>(
+                    g.name, g.version.min(1), qh, (),
+                ));
+            }
+            "ext_image_copy_capture_manager_v1" if inner.cap_mgr.is_none() => {
+                inner.cap_mgr = Some(registry.bind::<ExtImageCopyCaptureManagerV1, _, _>(
+                    g.name, g.version.min(1), qh, (),
+                ));
+            }
+            "wp_viewporter" if inner.viewporter.is_none() => {
+                inner.viewporter = Some(registry.bind::<WpViewporter, _, _>(
+                    g.name, g.version.min(1), qh, (),
+                ));
+            }
+            "zwp_linux_dmabuf_v1" if inner.dmabuf.is_none() => {
+                inner.dmabuf = Some(registry.bind::<ZwpLinuxDmabufV1, _, _>(
+                    g.name, g.version.min(5), qh, (),
+                ));
+            }
+            "umbriel_global_shortcuts_manager_v1" if inner.sc_mgr.is_none() => {
+                inner.sc_mgr = Some(registry.bind::<UmbrielGlobalShortcutsManagerV1, _, _>(
+                    g.name, g.version.min(1), qh, (),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main loop
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Global hotkeys (umbriel_global_shortcuts_manager_v1)
+// ---------------------------------------------------------------------------
+
+/// (shortcut id, description, key) — triggers are built from the configured
+/// modifier set: arrows cycle, digits focus by on-screen order.
+const HK_BINDINGS: &[(&str, &str, &str)] = &[
+    ("cycle-next", "Cycle to next EVE client", "Right"),
+    ("cycle-prev", "Cycle to previous EVE client", "Left"),
+    ("index-0", "Focus client 1", "1"),
+    ("index-1", "Focus client 2", "2"),
+    ("index-2", "Focus client 3", "3"),
+    ("index-3", "Focus client 4", "4"),
+    ("index-4", "Focus client 5", "5"),
+    ("index-5", "Focus client 6", "6"),
+    ("index-6", "Focus client 7", "7"),
+    ("index-7", "Focus client 8", "8"),
+    ("index-8", "Focus client 9", "9"),
+];
+
+/// Umbriel chord syntax uses "Ctrl+Alt+Right"-style names; our trigger
+/// grammar uses "CTRL+ALT+Right". Map modifier tokens, keep the key.
+fn hk_chord(mods: &str, key: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for m in mods.split('+') {
+        parts.push(match m {
+            "CTRL" | "CONTROL" => "Ctrl",
+            "ALT" => "Alt",
+            "SHIFT" => "Shift",
+            "LOGO" | "SUPER" | "META" => "Super",
+            _ => return None, // NUM etc: no chord equivalent
+        });
+    }
+    if parts.is_empty() {
+        return None; // bare key would fire on every press
+    }
+    parts.push(match key {
+        "Right" => "Right",
+        "Left" => "Left",
+        other => other,
+    });
+    Some(parts.join("+"))
+}
+
+/// Write [global_shortcuts.fleetglass] overrides into Umbriel's config.toml.
+/// Approved triggers are sticky in the compositor's grant store, so the
+/// only way to change a bound chord post-approval is a config override —
+/// which resolve() checks before the stored trigger. Umbriel reloads its
+/// config live and rebinds affected sessions.
+fn write_umbriel_overrides(mods: &str) {
+    let path = format!("{}/.config/umbriel/config.toml", env!("HOME"));
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    // Drop any existing fleetglass section (duplicate TOML tables are a
+    // load error, so we must replace rather than append blindly).
+    let mut out = String::with_capacity(text.len() + 512);
+    let mut skip = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('[') {
+            skip = trimmed.starts_with("[global_shortcuts.fleetglass]")
+                || trimmed.starts_with("[global_shortcuts.\"fleetglass\"]");
+        }
+        if !skip {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    text = out;
+    let mut section = String::from("\n[global_shortcuts.fleetglass]\n");
+    let mut any = false;
+    for (id, _desc, key) in HK_BINDINGS {
+        if let Some(chord) = hk_chord(mods, key) {
+            section.push_str(&format!("\"{id}\" = \"{chord}\"\n"));
+            any = true;
+        }
+    }
+    if !any {
+        eprintln!("[hotkeys] hotkey_mods '{mods}' has no chord mapping — overrides not written");
+        return;
+    }
+    text.push_str(&section);
+    match std::fs::write(&path, &text) {
+        Ok(()) => eprintln!("[hotkeys] wrote umbriel overrides for mods={mods}"),
+        Err(e) => eprintln!("[hotkeys] could not write {}: {e}", path),
+    }
+}
+
+fn shortcut_cred_path() -> String {
+    fleetglass::config_dir().join("umbriel-shortcuts.json").to_string_lossy().to_string()
+}
+
+fn load_shortcut_credential() -> Option<String> {
+    let text = std::fs::read_to_string(shortcut_cred_path()).ok()?;
+    serde_json::from_str::<Value>(&text)
+        .ok()?
+        .get("credential")?
+        .as_str()
+        .map(|s| s.to_string())
+}
+
+fn save_shortcut_credential(token: &str) {
+    let path = shortcut_cred_path();
+    if let Some(dir) = std::path::Path::new(&path).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(s) = serde_json::to_string(&serde_json::json!({"credential": token})) {
+        let _ = std::fs::write(&path, s);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+/// qh-taking wrapper: session creation requires the queue handle.
+fn init_hotkeys_qh(inner: &mut Inner, qh: &QueueHandle<ClientState>) {
+    let Some(mgr) = inner.sc_mgr.clone() else {
+        eprintln!("[hotkeys] umbriel_global_shortcuts_manager_v1 unavailable — disabled");
+        return;
+    };
+    if inner.sc_session.is_some() {
+        return;
+    }
+    let session = mgr.create_session("fleetglass".to_string(), qh, ());
+    let mods = inner.settings.hotkey_mods.clone();
+    for (id, desc, key) in HK_BINDINGS {
+        session.add_shortcut(
+            id.to_string(),
+            desc.to_string(),
+            format!("{mods}+{key}"),
+        );
+    }
+    inner.sc_session = Some(session.clone());
+    inner.sc_req = 0;
+    if let Some(cred) = load_shortcut_credential() {
+        inner.sc_req += 1;
+        session.restore(inner.sc_req, cred);
+        eprintln!("[hotkeys] restoring credential");
+    } else {
+        inner.sc_req += 1;
+        session.bind(inner.sc_req);
+        eprintln!("[hotkeys] no credential — requesting approval");
+    }
+}
+
+fn destroy_hotkeys(inner: &mut Inner) {
+    if let Some(s) = inner.sc_session.take() {
+        s.destroy();
+    }
+}
+
+/// Thumbnail indices in on-screen order (x, then y) — the single source of
+/// truth for hotkey numbering AND arrow cycling, matching the Python app.
+fn thumb_order(inner: &Inner) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..inner.thumbs.len()).collect();
+    order.sort_by(|&a, &b| {
+        inner.thumbs[a]
+            .x
+            .partial_cmp(&inner.thumbs[b].x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                inner.thumbs[a]
+                    .y
+                    .partial_cmp(&inner.thumbs[b].y)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
+    order
+}
+
+/// Recompute each thumbnail's Ctrl+Alt+N badge from its on-screen rank.
+/// Runs every tick; string compares make steady-state cost trivial.
+/// "CTRL+ALT" -> "Ctrl+Alt" for badge text.
+fn hk_mods_display(mods: &str) -> String {
+    mods.split('+')
+        .map(|m| {
+            let mut c = m.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str().to_lowercase().as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn refresh_hotkey_labels(inner: &mut Inner) {
+    let enabled = inner.settings.hotkeys_enabled && inner.settings.show_hotkey_overlay;
+    let mods = hk_mods_display(&inner.settings.hotkey_mods);
+    for (rank, &i) in thumb_order(inner).iter().enumerate() {
+        let label = if enabled && rank < 9 {
+            format!("{mods}+{}", rank + 1)
+        } else {
+            String::new()
+        };
+        let t = &mut inner.thumbs[i];
+        if t.hotkey != label {
+            t.hotkey = label;
+            t.chrome_key = None; // force chrome rebuild to draw/clear the bar
+        }
+    }
+}
+
+/// Focus the client a shortcut id refers to. Ordering matches the Python
+/// app: thumbnails sorted by on-screen position (x, then y); digits are
+/// 1-based into that order, arrows cycle relative to the active client.
+fn fire_hotkey(inner: &mut Inner, id: &str) {
+    // Auto-repeat guard: one switch per 250 ms.
+    let now = Instant::now();
+    if let Some(last) = inner.last_hotkey_fire {
+        if now.duration_since(last) < Duration::from_millis(250) {
+            return;
+        }
+    }
+    inner.last_hotkey_fire = Some(now);
+
+    let ids: Vec<String> = thumb_order(inner)
+        .iter()
+        .map(|&i| inner.thumbs[i].window_id.clone())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let target = if id == "cycle-next" || id == "cycle-prev" {
+        let step: isize = if id == "cycle-next" { 1 } else { -1 };
+        match inner
+            .active_window
+            .as_ref()
+            .and_then(|aw| ids.iter().position(|w| w == aw))
+        {
+            Some(i) => ids[(i as isize + step).rem_euclid(ids.len() as isize) as usize].clone(),
+            None => {
+                if step > 0 { ids[0].clone() } else { ids[ids.len() - 1].clone() }
+            }
+        }
+    } else if let Some(rest) = id.strip_prefix("index-") {
+        match rest.parse::<usize>() {
+            Ok(i) if i < ids.len() => ids[i].clone(),
+            _ => return,
+        }
+    } else {
+        return;
+    };
+    eprintln!("[hotkey] {id} -> {target}");
+    ipc_mod::window_focus(&target);
+}
+
+/// Drain fired shortcut ids and dispatch them.
+fn drain_hotkeys(inner: &mut Inner) {
+    for id in std::mem::take(&mut inner.hotkey_actions) {
+        fire_hotkey(inner, &id);
+    }
+}
+
+/// Reload config.json after the settings dialog rewrites it and apply
+/// whatever changed live. Thumbnail size changes rebuild surfaces and
+/// respawn capture sessions; everything else is picked up next tick.
+fn apply_config_reload(
+    state: &ClientState,
+    qh: &QueueHandle<ClientState>,
+    text: &str,
+    windows: &[Value],
+) {
+    let new = settings_from_str(text);
+    let mut inner = state.inner.borrow_mut();
+    inner.cfg_text = text.to_string();
+    let size_changed =
+        new.thumb_w != inner.settings.thumb_w || new.thumb_h != inner.settings.thumb_h;
+    let hk_changed = new.hotkeys_enabled != inner.settings.hotkeys_enabled
+        || new.hotkey_mods != inner.settings.hotkey_mods;
+    let out_changed = new.output_name != inner.settings.output_name;
+    let (w, h) = (new.thumb_w, new.thumb_h);
+    let hk_enabled = new.hotkeys_enabled;
+    inner.settings = new;
+    let (bc, sl) = (inner.settings.border_color, inner.settings.show_overlay);
+    for t in inner.thumbs.iter_mut() {
+        t.border_color = bc;
+        t.show_label = sl;
+        t.chrome_key = None; // force border/label redraw
+    }
+    if size_changed {
+        resize_thumbs(&mut inner, w, h, qh);
+        eprintln!("[config] thumbnail size -> {w}x{h}");
+    }
+    if hk_changed {
+        destroy_hotkeys(&mut inner);
+        if hk_enabled {
+            write_umbriel_overrides(&inner.settings.hotkey_mods);
+            init_hotkeys_qh(&mut inner, qh);
+        }
+    }
+    if out_changed {
+        respawn_thumbs_for_output(&mut inner);
+        eprintln!("[config] thumbnail output -> {}", inner.settings.output_name);
+        drop(inner);
+        apply_windows_snapshot(state, qh, windows);
+        return;
+    }
+    eprintln!("[config] reloaded: fps={} snap={} grid={} zoom={} hide_active={} overlay={}",
+        1000 / inner.settings.refresh_ms.max(1), inner.settings.edge_snap,
+        inner.settings.grid_size, inner.settings.zoom_on_hover,
+        inner.settings.hide_active, inner.settings.show_overlay);
+}
+
+fn main() -> Result<(), String> {
+    // `fleetglass --settings` opens the GTK settings dialog and exits;
+    // it edits config.json which a running overlay picks up live.
+    if std::env::args().any(|a| a == "--settings" || a == "-s") {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let dialog = exe.with_file_name("fleetglass-settings");
+        std::process::Command::new(dialog)
+            .spawn()
+            .map_err(|e| format!("spawn settings dialog: {e}"))?;
+        return Ok(());
+    }
+    let settings = load_settings();
+    eprintln!("[fleetglass] settings: {}x{} fps={} edge_snap={} grid={} zoom={}",
+        settings.thumb_w, settings.thumb_h, 1000 / settings.refresh_ms.max(1),
+        settings.edge_snap, settings.grid_size, settings.zoom_on_hover);
+
+    eprintln!("[main] connecting");
+    let conn = Connection::connect_to_env().map_err(|e| format!("connect: {e}"))?;
+    eprintln!("[main] connected");
+    let (globals, mut queue) = registry_queue_init::<ClientState>(&conn).map_err(|e| format!("init: {e}"))?;
+    eprintln!("[main] queue init done");
+    let qh = queue.handle();
+    let mut state = ClientState::default();
+    {
+        let mut inner = state.inner.borrow_mut();
+        bind_initial_globals(&globals, &qh, &mut inner);
+    }
+    eprintln!("[main] globals bound");
+    state.inner.borrow_mut().settings = settings;
+    state.inner.borrow_mut().ipc_rx = Some(ipc_mod::subscribe_windows());
+    state.inner.borrow_mut().tray_rx = tray::spawn();
+    {
+        let mut inner = state.inner.borrow_mut();
+        if inner.settings.hotkeys_enabled {
+            write_umbriel_overrides(&inner.settings.hotkey_mods);
+            init_hotkeys_qh(&mut inner, &qh);
+        }
+    }
+
+    let mut last_poll = Instant::now();
+    let mut last_windows = ipc_mod::windows();
+    let mut last_resnap = Instant::now();
+    let mut last_cfg_check = Instant::now();
+    let cfg_path = fleetglass::config_dir().join("config.json").to_string_lossy().to_string();
+    {
+        let mut inner = state.inner.borrow_mut();
+        inner.cfg_text = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+    }
+    state.inner.borrow_mut().ipc_outputs = parse_ipc_outputs(&ipc_mod::outputs());
+    eprintln!("[main] {} ipc outputs", state.inner.borrow().ipc_outputs.len());
+
+    loop {
+        // 1. Drain events: first anything already buffered in the queue
+        //    (socket may be empty even though events are pending), then
+        //    whatever is readable on the socket right now.
+        // Pull socket -> queue buffer (nonblocking), then dispatch.
+        if let Some(guard) = conn.prepare_read() {
+            match guard.read() {
+                Ok(n) => debug_log(format_args!("[read] {n} events read")),
+                // WouldBlock is the normal idle path: nothing new on the socket.
+                Err(wayland_backend::client::WaylandError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => eprintln!("[read-err] {e}"),
+            }
+        }
+        loop {
+            match queue.dispatch_pending(&mut state) {
+                Ok(0) => break,
+                Ok(n) => {
+                    debug_log(format_args!("[dispatch] {n} events"));
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("[dispatch-err] {e}");
+                    break;
+                }
+            }
+        }
+
+        // 2. Drain IPC snapshot -> spawn/remove thumbs.
+        let mut spawn_list: Vec<Value> = Vec::new();
+        {
+            let inner = state.inner.borrow_mut();
+            if let Some(rx) = &inner.ipc_rx {
+                while let Ok(entries) = rx.try_recv() {
+                    spawn_list = entries;
+                }
+            }
+        }
+        if !spawn_list.is_empty() {
+            last_windows = spawn_list.clone();
+            apply_windows_snapshot(&state, &qh, &spawn_list);
+        } else if last_resnap.elapsed() > Duration::from_secs(2) {
+            last_resnap = Instant::now();
+            // Refresh output layout + retry spawns for late handles.
+            state.inner.borrow_mut().ipc_outputs = parse_ipc_outputs(&ipc_mod::outputs());
+            if !last_windows.is_empty() {
+                apply_windows_snapshot(&state, &qh, &last_windows);
+            }
+        }
+
+        // 2b. Config file watch: the settings dialog rewrites config.json;
+        //     apply changes live (size changes rebuild thumbs + captures).
+        if last_cfg_check.elapsed() > Duration::from_millis(500) {
+            last_cfg_check = Instant::now();
+            if let Ok(text) = std::fs::read_to_string(&cfg_path) {
+                let ours = state.inner.borrow().cfg_text.clone();
+                if !ours.is_empty() && text != ours {
+                    apply_config_reload(&state, &qh, &text, &last_windows);
+                    state.inner.borrow_mut().cfg_text = text;
+                } else if ours.is_empty() {
+                    state.inner.borrow_mut().cfg_text = text;
+                }
+            }
+        }
+
+        // 3. Per-tick work: acks, capture buffers, frame requests, presents,
+        //    hover-zoom timeouts, drag grid snap.
+        let now = Instant::now();
+        let mut presents: Vec<usize> = Vec::new();
+        let mut need_flush = false;
+        {
+            let mut inner = state.inner.borrow_mut();
+            let shm = inner.shm.clone();
+            let dmabuf = inner.dmabuf.clone();
+
+            for (i, t) in inner.thumbs.iter_mut().enumerate() {
+                // Configure acks happen inline in the layer dispatch.
+                // Allocate the rotating capture shm set once constraints
+                // arrive: 3 buffers let the display side hold one while
+                // the compositor writes another.
+                if let (Some(cap), Some(shm)) = (&mut t.capture, &shm) {
+                    if cap.bufs.is_empty() && cap.c_done {
+                        if let Some((bw, bh)) = cap.c_buf_size {
+                            // Prefer dma-buf: the compositor's copy stays
+                            // GPU->GPU and the surface displays it directly,
+                            // eliminating the wl_shm readback + re-upload.
+                            // Falls back to wl_shm when dmabuf globals or
+                            // GBM allocation are unavailable.
+                            let mut dma_made = false;
+                            if let (Some(dev), Some(dm)) = (cap.c_dmabuf_device, &dmabuf) {
+                                // GBM device is opened per allocation
+                                // (once per capture session); cheap enough
+                                // not to cache.
+                                if let Some(g) = gbm::Gbm::for_dev_t(dev) {
+                                    for want in [
+                                        gbm::DRM_FORMAT_XRGB8888,
+                                        gbm::DRM_FORMAT_ARGB8888,
+                                    ] {
+                                        if let Some((fmt, mods)) = cap
+                                            .c_dmabuf_formats
+                                            .iter()
+                                            .find(|(f, _)| *f == want)
+                                        {
+                                            for _ in 0..3 {
+                                                if let Some(parts) = g.alloc(
+                                                    bw as u32,
+                                                    bh as u32,
+                                                    *fmt,
+                                                    mods,
+                                                ) {
+                                                    let d = parts.into_buffer(
+                                                        bw as u32,
+                                                        bh as u32,
+                                                        dm,
+                                                        &qh,
+                                                    );
+                                                    cap.bufs.push(capture::CapBuf {
+                                                        storage:
+                                                            capture::BufStorage::Dma(d),
+                                                        state: capture::BufState::Free,
+                                                    });
+                                                    dma_made = true;
+                                                }
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if !dma_made {
+                                let cap_fmt = if cap
+                                    .c_formats
+                                    .iter()
+                                    .any(|f| matches!(f, wayland_client::WEnum::Value(wl_shm::Format::Xrgb8888)))
+                                {
+                                    wl_shm::Format::Xrgb8888
+                                } else {
+                                    wl_shm::Format::Argb8888
+                                };
+                                for _ in 0..3 {
+                                    if let Some(b) = capture::make_shm_buf(
+                                        shm,
+                                        bw as u32,
+                                        bh as u32,
+                                        cap_fmt,
+                                        &qh,
+                                    ) {
+                                        cap.bufs.push(capture::CapBuf {
+                                            storage: capture::BufStorage::Shm(b),
+                                            state: capture::BufState::Free,
+                                        });
+                                    }
+                                }
+                            }
+                            if !cap.bufs.is_empty() {
+                                cap.buf_w = bw;
+                                cap.buf_h = bh;
+                                t.img_dirty = true;
+                                need_flush = true;
+                                let backend = if dma_made { "dmabuf" } else { "shm" };
+                                eprintln!("[cap] buffers thumb {i}: {}x{} {backend}", bw, bh);
+                                write_capture_status(backend);
+                            }
+                        }
+                    }
+                }
+                // First frames give us the real buffer aspect; re-letterbox
+                // the content viewport once.
+                if t.img_dirty {
+                    t.img_dirty = false;
+                    t.layout_img();
+                    if let Some(vp) = &t.content_viewport {
+                        vp.set_destination(t.img_w, t.img_h);
+                    }
+                    t.content_layer.set_size(t.img_w as u32, t.img_h as u32);
+                    t.commit_pos();
+                    need_flush = true;
+                }
+                // Chrome commits only when its visual state changes.
+                if let Some(shm_ref) = shm.as_ref() {
+                    t.update_chrome(shm_ref, &qh);
+                }
+                if t.capture.as_ref().map(|c| c.ready).unwrap_or(false) {
+                    presents.push(i);
+                }
+            }
+        }
+
+        // Frame requests: per-thumb deadlines spread captures across the
+        // interval (Python's per-widget GLib timers do the same); firing
+        // them all in one batch stalls the compositor's render pipeline.
+        {
+            let refresh = Duration::from_millis(state.inner.borrow().settings.refresh_ms);
+            let mut inner = state.inner.borrow_mut();
+            let mut new_frames: Vec<(ObjectId, usize)> = Vec::new();
+            for (i, t) in inner.thumbs.iter_mut().enumerate() {
+                if t.hidden || t.minimized || now < t.next_req {
+                    continue;
+                }
+                let requested = if let Some(cap) = t.capture.as_mut() {
+                    if !cap.bufs.is_empty() && !cap.pending && !cap.ready {
+                        cap.request_frame(&qh).map(|f| f.id())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(fid) = requested {
+                    new_frames.push((fid, i));
+                    need_flush = true;
+                    let stride = 1 + (t.unchanged_streak / 15).min(4);
+                    // Jitter within the interval so captures don't land in
+                    // a fixed rhythm (Python's drifting GLib timers do the
+                    // same accidentally); metronomic bursts spike the FPS.
+                    t.jitter_state ^= t.jitter_state << 13;
+                    t.jitter_state ^= t.jitter_state >> 7;
+                    t.jitter_state ^= t.jitter_state << 17;
+                    // Center the jitter on the interval so the mean rate
+                    // stays at refresh_fps/stride.
+                    let half = refresh / 2;
+                    let jitter_ms = (t.jitter_state % (refresh.as_millis() as u64).max(1)) as u32;
+                    t.next_req = now + refresh * stride as u32 - half
+                        + Duration::from_millis(jitter_ms as u64);
+                }
+                // Pending/busy: leave next_req in the past so the next
+                // loop pass retries as soon as the frame completes.
+            }
+            inner.frame_to_thumb.extend(new_frames);
+        }
+
+        // Finalize stale drags: if the button was released while pointer
+        // focus was lost (leave mid-drag), no release event will arrive.
+        {
+            let mut inner = state.inner.borrow_mut();
+            if inner.pointer_btn.is_none() {
+                let mut stale: Vec<(String, f64, f64)> = Vec::new();
+                for t in inner.thumbs.iter_mut() {
+                    if t.drag.is_some() {
+                        t.disarm_drag_input();
+                        if let Some(d) = t.drag.take() {
+                            if d.active {
+                                stale.push((t.title.clone(), t.x, t.y));
+                            }
+                        }
+                    }
+                }
+                if !stale.is_empty() {
+                    sync_and_save_positions(&mut inner);
+                }
+            }
+        }
+
+        // Persist spawn/de-overlap position changes once per tick.
+        {
+            let mut inner = state.inner.borrow_mut();
+            if inner.positions_dirty {
+                inner.positions_dirty = false;
+                sync_and_save_positions(&mut inner);
+            }
+        }
+
+        // Present ready frames.
+        {
+            let mut inner = state.inner.borrow_mut();
+            let shm = inner.shm.clone();
+            if shm.is_some() {
+                // Spread surface commits across loop passes: several frames
+                // readying in one batch would otherwise commit back-to-back.
+                for i in presents.into_iter().take(1) {
+                    if let Some(t) = inner.thumbs.get_mut(i) {
+                        t.present_content();
+                    }
+                }
+            }
+        }
+
+        // Zoom on hover (size change -> realloc display buf + set_size).
+        {
+            let mut inner = state.inner.borrow_mut();
+            let shm = inner.shm.clone();
+            let (zoh, zf) = (inner.settings.zoom_on_hover, inner.settings.zoom_factor);
+            let zoomed_ids: Vec<usize> = inner
+                .thumbs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    let want_zoom = zoh && t.pointer_in && !t.pinned;
+                    let want = if want_zoom {
+                        (t.base_w as f64 * zf).round() as i32
+                    } else {
+                        t.base_w
+                    };
+                    want != t.w
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for i in zoomed_ids {
+                if let (Some(t), Some(shm)) = (inner.thumbs.get_mut(i), shm.clone()) {
+                    let want_zoom = zoh && t.pointer_in && !t.pinned;
+                    let nw = if want_zoom {
+                        (t.base_w as f64 * zf).round() as i32
+                    } else {
+                        t.base_w
+                    };
+                    let nh = if want_zoom {
+                        (t.base_h as f64 * zf).round() as i32
+                    } else {
+                        t.base_h
+                    };
+                    t.set_size(nw, nh, &qh, &shm);
+                }
+            }
+        }
+
+        let _ = need_flush;
+        conn.flush().map_err(|e| e.to_string())?;
+
+        // 3b. Fire any shortcuts + refresh hotkey badges (order can change
+        //     on drags and client add/remove).
+        {
+            let mut inner = state.inner.borrow_mut();
+            drain_hotkeys(&mut inner);
+            refresh_hotkey_labels(&mut inner);
+        }
+
+        // 3c. Tray menu commands.
+        {
+            let mut inner = state.inner.borrow_mut();
+            let mut toggled = false;
+            if let Some(rx) = &inner.tray_rx {
+                while rx.try_recv().is_ok() {
+                    toggled = true;
+                }
+            }
+            if toggled {
+                inner.thumbs_hidden = !inner.thumbs_hidden;
+                let hidden = inner.thumbs_hidden;
+                if let (Some(shm), Some(comp)) = (&inner.shm, &inner.compositor) {
+                    let (shm, comp) = (shm.clone(), comp.clone());
+                    for t in inner.thumbs.iter_mut() {
+                        t.set_hidden(hidden, &shm, &comp, &qh);
+                    }
+                    // Re-apply focus state so the active-client hidden thumb
+                    // and borders come back correctly on show.
+                    let active = inner.active_window.clone();
+                    update_focus_state(&mut inner, active, &qh);
+                }
+                eprintln!("[tray] thumbnails {}", if hidden { "hidden" } else { "shown" });
+            }
+        }
+
+        // 4. Sleep until next tick or wayland activity.
+        let elapsed = last_poll.elapsed();
+        let tick = Duration::from_millis(4);
+        if elapsed < tick {
+            let backend = conn.backend();
+            let fd = backend.poll_fd();
+            let mut pfd = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let timeout = (tick - elapsed).as_millis().min(50) as i32;
+            unsafe {
+                libc::poll(&mut pfd, 1, timeout);
+            }
+        }
+        last_poll = Instant::now();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_defaults_on_garbage() {
+        let s = settings_from_str("not json {{{");
+        assert_eq!(s.thumb_w, THUMB_W);
+        assert_eq!(s.refresh_ms, 200);
+        assert!(s.edge_snap);
+        assert!(s.hotkeys_enabled);
+        assert_eq!(s.hotkey_mods, "CTRL+ALT");
+    }
+
+    #[test]
+    fn settings_parses_known_keys() {
+        let s = settings_from_str(
+            r##"{"thumbnail_width": 300, "thumbnail_height": 200,
+               "refresh_fps": 10, "edge_snap": false, "snap_to_grid": true,
+               "grid_size": 48, "zoom_on_hover": true, "zoom_factor": 1.5,
+               "active_border_color": "#FF0000", "thumbnail_output": "DP-2",
+               "hide_active_client": true, "show_overlay": false,
+               "hotkeys_enabled": false, "show_hotkey_overlay": false,
+               "hotkey_mods": "ctrl+shift"}"##,
+        );
+        assert_eq!(s.thumb_w, 300);
+        assert_eq!(s.thumb_h, 200);
+        assert_eq!(s.refresh_ms, 100);
+        assert!(!s.edge_snap);
+        assert!(s.snap_to_grid);
+        assert_eq!(s.grid_size, 48);
+        assert!(s.zoom_on_hover);
+        assert!((s.zoom_factor - 1.5).abs() < f64::EPSILON);
+        assert_eq!(s.border_color, [0x00, 0x00, 0xff, 0xff]); // #FF0000 BGRA
+        assert_eq!(s.output_name, "DP-2");
+        assert!(s.hide_active);
+        assert!(!s.show_overlay);
+        assert!(!s.hotkeys_enabled);
+        assert!(!s.show_hotkey_overlay);
+        assert_eq!(s.hotkey_mods, "CTRL+SHIFT"); // uppercased
+    }
+
+    #[test]
+    fn settings_ignores_bad_refresh_fps() {
+        let s = settings_from_str(r#"{"refresh_fps": 0}"#);
+        assert_eq!(s.refresh_ms, 200); // non-positive falls back to default
+    }
+
+    #[test]
+    fn hex_to_bgra_swaps_channels() {
+        assert_eq!(hex_to_bgra("#00FF00"), Some([0x00, 0xff, 0x00, 0xff]));
+        assert_eq!(hex_to_bgra("#FF0000"), Some([0x00, 0x00, 0xff, 0xff]));
+        assert_eq!(hex_to_bgra("00FF00"), Some([0x00, 0xff, 0x00, 0xff]));
+        assert_eq!(hex_to_bgra("#FFF"), None);
+        assert_eq!(hex_to_bgra("#GGGGGG"), None);
+        assert_eq!(hex_to_bgra(""), None);
+    }
+
+    #[test]
+    fn eve_title_detection() {
+        assert!(is_eve_title("EVE - Sir Nicorn"));
+        assert!(is_eve_title("EVE - Sir Nicorn [HQ]"));
+        assert!(!is_eve_title("Firefox"));
+        assert!(!is_eve_title("eve - lowercase"));
+        assert!(!is_eve_title(""));
+    }
+
+    #[test]
+    fn hk_chord_maps_modifiers() {
+        assert_eq!(hk_chord("CTRL+ALT", "Right").as_deref(), Some("Ctrl+Alt+Right"));
+        assert_eq!(hk_chord("CTRL", "1").as_deref(), Some("Ctrl+1"));
+        assert_eq!(hk_chord("CTRL+SHIFT", "9").as_deref(), Some("Ctrl+Shift+9"));
+        assert_eq!(hk_chord("ALT", "Left").as_deref(), Some("Alt+Left"));
+    }
+
+    #[test]
+    fn hk_chord_rejects_unmapped() {
+        assert_eq!(hk_chord("", "1"), None);       // bare key too dangerous
+        assert_eq!(hk_chord("NUM", "1"), None);    // no chord equivalent
+        assert_eq!(hk_chord("CTRL+NUM", "1"), None);
+    }
+
+    #[test]
+    fn hk_mods_display_titlecases() {
+        assert_eq!(hk_mods_display("CTRL+ALT"), "Ctrl+Alt");
+        assert_eq!(hk_mods_display("CTRL"), "Ctrl");
+        assert_eq!(hk_mods_display("ctrl+shift"), "Ctrl+Shift");
+    }
+}

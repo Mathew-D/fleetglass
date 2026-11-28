@@ -1,0 +1,71 @@
+# Fleetglass
+
+Live thumbnail previews of running EVE Online clients on Linux, for
+multiboxing: click to focus a client, drag to reposition, global
+client-switching hotkeys, pins, snapping, saved layouts, a settings
+dialog, and a tray icon.
+
+Native Wayland rewrite in Rust, targeting the Umbriel compositor.
+Based on PodSight (the original Python/GTK app). Window discovery over
+Umbriel IPC, zero-copy frames via
+`ext-image-copy-capture` attached directly to layer-shell surfaces
+(`wp_viewporter` handles letterboxing), `wlr-layer-shell` overlays,
+`umbriel_global_shortcuts_manager_v1` hotkeys, and a GTK4 settings
+helper. Config lives at `~/.config/fleetglass/config.json`.
+
+## Build, install, run
+
+```bash
+./install.sh                 # build + install to ~/.local (binaries,
+                             # icon, .desktop launcher with Settings action)
+./install.sh --autostart     # also launch Fleetglass at login
+./install.sh --uninstall     # remove everything
+
+cd rust
+cargo build --release
+./target/release/fleetglass              # overlay
+./target/release/fleetglass --settings   # settings dialog
+cargo test --release                      # unit tests
+```
+
+Requires a Wayland session on Umbriel (or a compositor advertising the
+same protocols) with EVE clients running as native Wayland windows.
+
+## Layout
+
+- `src/main.rs` - event loop, thumb lifecycle, settings, hotkeys
+- `src/capture.rs` - ext-image-copy-capture sessions + buffer pool
+  (dma-buf via GBM preferred, wl_shm fallback)
+- `src/gbm.rs` - libgbm FFI for dma-buf allocation
+- `src/thumb.rs` - per-client surfaces, chrome rendering, drag/snap
+- `src/ipc.rs` - Umbriel IPC client (lib, shared with settings UI)
+- `src/tray.rs` - StatusNotifier tray icon (ksni)
+- `src/bin/fleetglass-settings.rs` - GTK4 settings dialog
+- `protocols/` - vendored Wayland protocol XMLs
+- `assets/` - icon artwork (`fleetglass.svg`, `fleetglass.png`)
+- `install.sh` - user install: binaries to `~/.local/bin`, icon theme
+  entries, `.desktop` launcher with a Settings action; `--autostart`
+  and `--uninstall` flags
+
+## Configuration
+
+`~/.config/fleetglass/config.json` - thumbnail size (preset per output
+resolution), refresh rate (1-30 fps), output picker, drag/snap/zoom
+toggles, hotkey enable + modifiers + badges, active border color,
+positions and pins. The settings dialog edits it live; the overlay
+watches the file and applies changes without restart, including
+output switches (full thumbnail respawn).
+
+The settings dialog's Display section also shows the active capture
+backend. The overlay reports it in
+`~/.config/fleetglass/capture-status.json` whenever capture buffers are
+allocated: `dmabuf` (GPU, zero-copy) or `shm` (wl_shm fallback).
+
+Global hotkeys go through Umbriel's shortcut manager: approved chords
+are stored in `~/.config/fleetglass/umbriel-shortcuts.json`, and the
+`[global_shortcuts.fleetglass]` overrides in Umbriel's `config.toml`
+track the chosen modifier set.
+
+## License
+
+MIT - see [LICENSE](LICENSE).
