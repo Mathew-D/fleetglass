@@ -293,6 +293,10 @@ pub struct Capture {
     /// "compositor tracks damage and this frame is clean" from "compositor
     /// never sends damage", where dma-buf frames must stay always-changed.
     pub damage_tracked: bool,
+    /// GBM device backing the dma-buf capture buffers. Must outlive
+    /// `bufs`: gbm_bo_destroy dereferences the device, so this field is
+    /// declared last and drops after the buffers.
+    pub gbm: Option<crate::gbm::Gbm>,
 }
 
 impl Capture {
@@ -330,6 +334,7 @@ impl Capture {
             ready_buf: usize::MAX,
             frame_damage: Vec::new(),
             damage_tracked: false,
+            gbm: None,
         }
     }
 

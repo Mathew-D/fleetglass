@@ -69,6 +69,9 @@ fn drm_node_for_dev(dev: u64) -> Option<String> {
 /// A GBM device opened on the node Umbriel requires.
 pub struct Gbm {
     dev: *mut gbm_device,
+    /// dev_t this device was opened for, so the owner can detect a
+    /// dmabuf_device constraint change and reopen.
+    pub dev_t: u64,
 }
 
 impl Gbm {
@@ -81,12 +84,12 @@ impl Gbm {
         if fd < 0 {
             return None;
         }
-        let dev = unsafe { gbm_create_device(fd) };
+        let gdev = unsafe { gbm_create_device(fd) };
         unsafe { libc::close(fd) };
-        if dev.is_null() {
+        if gdev.is_null() {
             return None;
         }
-        Some(Gbm { dev })
+        Some(Gbm { dev: gdev, dev_t: dev })
     }
 
     /// Allocate a dma-buf of w*h in `format`, letting GBM pick among
@@ -220,5 +223,58 @@ impl Drop for DmaBuf {
             gbm_bo_destroy(self.bo);
             libc::close(self.fd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    /// dev_t of the first render node, if this machine has a GPU.
+    /// Tests skip (not fail) on headless CI.
+    fn gpu_dev_t() -> Option<u64> {
+        let mut names: Vec<String> = fs::read_dir("/dev/dri")
+            .ok()?
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("renderD"))
+            .collect();
+        names.sort();
+        for n in names {
+            if let Ok(md) = fs::metadata(format!("/dev/dri/{n}")) {
+                return Some(md.rdev());
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn drm_node_roundtrip() {
+        let Some(dev) = gpu_dev_t() else { return };
+        assert!(drm_node_for_dev(dev).is_some());
+        assert!(drm_node_for_dev(u64::MAX).is_none());
+    }
+
+    /// The ordering Capture relies on: BOs are destroyed while their
+    /// GBM device is still alive, and the device is destroyed last.
+    /// Regressing this (device dropped first) segfaults in
+    /// gbm_bo_destroy — the window-close crash this guards.
+    #[test]
+    fn bo_destroys_with_live_device() {
+        let Some(dev) = gpu_dev_t() else { return };
+        let Some(g) = Gbm::for_dev_t(dev) else { return };
+        let Some(parts) = g.alloc(64, 64, DRM_FORMAT_XRGB8888, &[0]) else {
+            return; // linear modifier unavailable on this driver
+        };
+        assert!(parts.fd >= 0);
+        assert!(parts.stride >= 64 * 4);
+        // DmaBufParts has no Drop; free the BO exactly like DmaBuf::drop
+        // does, while `g` is still in scope.
+        unsafe {
+            gbm_bo_destroy(parts.bo);
+            libc::close(parts.fd);
+        }
+        // `g` drops here, after the BO — the order that must hold.
     }
 }

@@ -1416,6 +1416,27 @@ fn resize_thumbs(inner: &mut Inner, w: i32, h: i32, qh: &QueueHandle<ClientState
 }
 
 /// Layer surfaces are bound to their wl_output at creation, so switching
+/// Tear down a capture session: in-flight frame, session, source, and
+/// every buffer's protocol objects. The wl_buffer/dmabuf backing is
+/// released by Drop; destroy requests must be sent first.
+fn teardown_capture(
+    frame_to_thumb: &mut HashMap<ObjectId, usize>,
+    session_to_thumb: &mut HashMap<ObjectId, usize>,
+    cap: &mut Capture,
+) {
+    if let Some(f) = cap.active_frame.take() {
+        let fid = f.id();
+        f.destroy();
+        frame_to_thumb.remove(&fid);
+    }
+    cap.session.destroy();
+    cap.source.destroy();
+    for mut b in cap.bufs.drain(..) {
+        b.storage.destroy_protocol();
+    }
+    session_to_thumb.remove(&cap.session.id());
+}
+
 /// `thumbnail_output` means destroying every thumbnail and respawning on
 /// the new output. Each thumb keeps its position relative to its old
 /// output's origin so the layout survives the move.
@@ -1461,17 +1482,11 @@ fn respawn_thumbs_for_output(inner: &mut Inner) {
     // Tear down every thumb: surfaces, viewports, regions, capture session.
     for mut t in inner.thumbs.drain(..) {
         if let Some(mut cap) = t.capture.take() {
-            if let Some(f) = cap.active_frame.take() {
-                let fid = f.id();
-                f.destroy();
-                inner.frame_to_thumb.remove(&fid);
-            }
-            cap.session.destroy();
-            cap.source.destroy();
-            for mut b in cap.bufs.drain(..) {
-                b.storage.destroy_protocol();
-            }
-            inner.session_to_thumb.remove(&cap.session.id());
+            teardown_capture(
+                &mut inner.frame_to_thumb,
+                &mut inner.session_to_thumb,
+                &mut cap,
+            );
         }
         // Role objects must die before their wl_surface: the viewport and
         // both layer surfaces are roles; destroying a surface first is a
@@ -1501,8 +1516,11 @@ fn respawn_thumbs_for_output(inner: &mut Inner) {
     inner.positions_dirty = true;
 }
 
-fn apply_windows_snapshot(state: &ClientState, qh: &QueueHandle<ClientState>, windows: &[Value]) {
-    let live: Vec<String> = windows
+/// Window ids that should have thumbnails: entries with an id and an
+/// EVE-style title. Duplicate ids are kept (contains() semantics are
+/// all the caller needs).
+fn live_window_ids(windows: &[Value]) -> Vec<String> {
+    windows
         .iter()
         .filter_map(|w| w.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
         .filter(|id| {
@@ -1513,21 +1531,44 @@ fn apply_windows_snapshot(state: &ClientState, qh: &QueueHandle<ClientState>, wi
                 .map(is_eve_title)
                 .unwrap_or(false)
         })
-        .collect();
-    // Remove thumbs whose windows vanished.
-    let mut inner = state.inner.borrow_mut();
-    let gone: Vec<usize> = inner
-        .thumbs
+        .collect()
+}
+
+/// Indices of thumbs whose window is no longer live, ascending.
+fn gone_indices(thumb_ids: &[String], live: &[String]) -> Vec<usize> {
+    thumb_ids
         .iter()
         .enumerate()
-        .filter(|(_, t)| !live.contains(&t.window_id))
+        .filter(|(_, id)| !live.contains(*id))
         .map(|(i, _)| i)
-        .collect();
+        .collect()
+}
+
+fn apply_windows_snapshot(state: &ClientState, qh: &QueueHandle<ClientState>, windows: &[Value]) {
+    let live = live_window_ids(windows);
+    // Remove thumbs whose windows vanished.
+    let mut inner = state.inner.borrow_mut();
+    let gone: Vec<usize> = gone_indices(
+        &inner.thumbs.iter().map(|t| t.window_id.clone()).collect::<Vec<_>>(),
+        &live,
+    );
+    let removed_any = !gone.is_empty();
     for i in gone.into_iter().rev() {
         let mut t = inner.thumbs.remove(i);
         inner.thumb_by_surface.remove(&t.surface_id);
         inner.thumb_by_layer.remove(&t.layer_id);
         inner.content_layer_to_thumb.remove(&t.content_layer_id);
+        // Capture session must be destroyed explicitly: leaking it keeps
+        // objects alive on a dead toplevel and can get the wayland
+        // connection killed by the compositor.
+        if let Some(mut cap) = t.capture.take() {
+            let im = &mut *inner;
+            teardown_capture(
+                &mut im.frame_to_thumb,
+                &mut im.session_to_thumb,
+                &mut cap,
+            );
+        }
         // Role objects before surfaces (same ordering rule as respawn).
         if let Some(vp) = t.content_viewport.take() {
             vp.destroy();
@@ -1559,6 +1600,26 @@ fn apply_windows_snapshot(state: &ClientState, qh: &QueueHandle<ClientState>, wi
     inner.thumb_by_layer = lay_ins.into_iter().collect();
     inner.content_layer_to_thumb = cont_ins.into_iter().collect();
     inner.session_to_thumb = sess_ins.into_iter().collect();
+    // Thumb indices shifted after removal; rebuild frame routing too.
+    // At most one frame is in flight per capture, so active_frame is
+    // the only entry each thumb can contribute.
+    inner.frame_to_thumb = inner
+        .thumbs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            t.capture
+                .as_ref()?
+                .active_frame
+                .as_ref()
+                .map(|f| (f.id(), i))
+        })
+        .collect();
+    // A drag owned by a removed thumb must not latch onto a shifted
+    // index; the per-thumb stale drag is disarmed by the tick loop.
+    if removed_any {
+        inner.drag_thumb = None;
+    }
     // Track the focused EVE client for border + hide_active_client.
     let active_id = windows
         .iter()
@@ -2146,10 +2207,14 @@ fn main() -> Result<(), String> {
                             // GBM allocation are unavailable.
                             let mut dma_made = false;
                             if let (Some(dev), Some(dm)) = (cap.c_dmabuf_device, &dmabuf) {
-                                // GBM device is opened per allocation
-                                // (once per capture session); cheap enough
-                                // not to cache.
-                                if let Some(g) = gbm::Gbm::for_dev_t(dev) {
+                                // The GBM device must outlive its BOs:
+                                // gbm_bo_destroy dereferences the device,
+                                // so it lives on the Capture (dropped
+                                // after bufs), not as a temporary here.
+                                if cap.gbm.as_ref().map(|g| g.dev_t) != Some(dev) {
+                                    cap.gbm = gbm::Gbm::for_dev_t(dev);
+                                }
+                                if let Some(g) = &cap.gbm {
                                     for want in [
                                         gbm::DRM_FORMAT_XRGB8888,
                                         gbm::DRM_FORMAT_ARGB8888,
@@ -2544,6 +2609,30 @@ mod tests {
         assert_eq!(hex_to_bgra("#FFF"), None);
         assert_eq!(hex_to_bgra("#GGGGGG"), None);
         assert_eq!(hex_to_bgra(""), None);
+    }
+
+    #[test]
+    fn live_window_ids_filters_eve_titles() {
+        use serde_json::json;
+        let windows = vec![
+            json!({"id": "w1", "title": "EVE - Sir Nicorn"}),
+            json!({"id": "w2", "title": "Firefox"}),
+            json!({"id": "w3"}), // no title
+            json!({"title": "EVE - NoId"}), // no id
+            json!({"id": "w4", "title": "EVE - Aylet [HQ]"}),
+        ];
+        assert_eq!(live_window_ids(&windows), vec!["w1", "w4"]);
+    }
+
+    #[test]
+    fn gone_indices_finds_missing_windows() {
+        let thumbs = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let live = vec!["b".to_string()];
+        assert_eq!(gone_indices(&thumbs, &live), vec![0, 2]);
+        // Nothing live -> everything goes, in index order.
+        assert_eq!(gone_indices(&thumbs, &[]), vec![0, 1, 2]);
+        // All live -> nothing removed.
+        assert_eq!(gone_indices(&thumbs, &thumbs), Vec::<usize>::new());
     }
 
     #[test]

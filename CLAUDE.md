@@ -66,7 +66,11 @@ matches the invoking shell).
 - Capture buffers prefer dma-buf (GBM on the dev_t Umbriel reports via
   the session's dmabuf_device/dmabuf_format events; LINEAR modifier
   first because GFX-tiled bos fail wlroots' begin_buffer_pass, and
-  GBM_BO_USE_RENDERING is required or copy_buffer fails). wl_shm is the
+  GBM_BO_USE_RENDERING is required or copy_buffer fails). The Gbm
+  device is stored on `Capture.gbm` (declared last so it drops after
+  `bufs`): gbm_bo_destroy dereferences the device, so it must outlive
+  every BO — a temporary device segfaults on the first buffer drop
+  (window close, respawn, resize). wl_shm is the
   automatic fallback. Change detection is dual-path: shm buffers are
   pixel-compared (alpha ignored), dma-buf buffers rely on the frame
   `damage` events (empty damage = identical frame, but only once
