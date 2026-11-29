@@ -276,7 +276,7 @@ pub struct Thumb {
     pub img_h: i32,
     /// Visual key of the last committed chrome frame; update_chrome()
     /// rebuilds+commits only when this changes.
-    pub chrome_key: Option<(bool, bool, bool, i32, i32, i32)>,
+    pub chrome_key: Option<(bool, bool, bool, bool, i32, i32, i32)>,
     /// Set when capture buffer dims first arrive; the tick loop then
     /// letterboxes the content viewport to the real aspect.
     pub img_dirty: bool,
@@ -302,6 +302,9 @@ pub struct Thumb {
     /// "Hidden" = transparent buffers + empty input region attached; the
     /// surfaces stay mapped so no configure/ack cycle is needed to restore.
     pub hidden: bool,
+    /// "Paused" = frozen thumbnail (no capture requests); chrome dims the
+    /// content and draws a PAUSED pill so the state is visible.
+    pub paused: bool,
     /// All-zero shm buffer attached to the content surface while hidden.
     /// attach(NULL) would unmap the surface, and wlroots' layer_surface_reset
     /// wipes the configure list -> in-flight acks die with "wrong configure
@@ -445,7 +448,7 @@ impl Thumb {
     /// state changes. Runs every tick; the key compare makes steady-state
     /// cost a few integer compares per thumbnail.
     pub fn update_chrome(&mut self, shm: &wl_shm::WlShm, qh: &wayland_client::QueueHandle<crate::ClientState>) {
-        let key = (self.active, self.hidden, self.show_label, self.disp_w, self.disp_h, self.buf_scale);
+        let key = (self.active, self.hidden, self.paused, self.show_label, self.disp_w, self.disp_h, self.buf_scale);
         if self.chrome_key == Some(key) {
             return;
         }
@@ -464,6 +467,13 @@ impl Thumb {
         }
         let Some(display) = &mut self.display else { return };
         display.pixels_mut().fill(0);
+        if self.paused {
+            // Translucent black over the whole surface dims the frozen
+            // frame below; chrome elements drawn after stay bright.
+            for p in display.pixels_mut().chunks_exact_mut(4) {
+                p[3] = 120;
+            }
+        }
         if !self.hidden {
             let stride = pw * 4;
             // Every thumbnail gets a subtle frame (matches the Python
@@ -497,6 +507,15 @@ impl Thumb {
                 if let Some(bar) = &self.hotkey_label {
                     let stride = pw * 4;
                     blend_label(display.pixels_mut(), stride, self.disp_w, self.disp_h, 0, self.disp_h - bar.h, bar);
+                }
+            }
+            if self.paused {
+                // Centered PAUSED pill over the dimmed frame.
+                if let Some(pill) = render_label("PAUSED", self.buf_scale) {
+                    let stride = pw * 4;
+                    let px = (self.disp_w - pill.w) / 2;
+                    let py = (self.disp_h - pill.h) / 2;
+                    blend_label(display.pixels_mut(), stride, self.disp_w, self.disp_h, px, py, &pill);
                 }
             }
         }

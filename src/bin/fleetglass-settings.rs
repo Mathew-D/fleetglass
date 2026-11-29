@@ -6,8 +6,10 @@
 
 use gtk4::prelude::*;
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
 use std::env;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 fn config_path() -> PathBuf {
     PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/".into()))
@@ -47,7 +49,7 @@ fn row(label: &str, widget: &impl IsA<gtk4::Widget>) -> gtk4::Box {
     b.set_margin_start(12);
     b.set_margin_end(12);
     let l = gtk4::Label::new(Some(label));
-    l.set_halign(gtk4::Align::End);
+    l.set_halign(gtk4::Align::Start);
     l.set_hexpand(true);
     b.append(&l);
     b.append(widget);
@@ -169,7 +171,8 @@ fn main() {
         let win = gtk4::ApplicationWindow::builder()
             .application(app)
             .title("Fleetglass Settings")
-            .default_width(460)
+            .default_width(800)
+            .default_height(600)
             .modal(false)
             .build();
 
@@ -177,49 +180,23 @@ fn main() {
         outer.set_margin_top(10);
         outer.set_margin_bottom(10);
 
+        // Two columns: settings frames on the left, the per-client list
+        // gets a full-height column on the right.
+        let cols = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        cols.set_margin_start(8);
+        cols.set_margin_end(8);
+        let left = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        left.set_hexpand(true);
+        let right = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        right.set_size_request(320, -1);
+        cols.append(&left);
+        cols.append(&right);
+        outer.append(&cols);
+
         // ---- Display ----
         let disp = frame("Display");
         let disp_v = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         disp_v.append(&gtk4::Box::new(gtk4::Orientation::Horizontal, 8)); // spacer row keeps grid tight
-        let outs = fleetglass::ipc::outputs();
-        let cur_out_cfg = get_str(&cfg, "thumbnail_output", "auto");
-        // Output picker: "auto" + enabled connector names from Umbriel IPC.
-        let out_combo = gtk4::ComboBoxText::new();
-        out_combo.append(Some("auto"), "auto");
-        for o in &outs {
-            if let Some(name) = o.get("name").and_then(|v| v.as_str()) {
-                if o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    out_combo.append(Some(name), name);
-                }
-            }
-        }
-        out_combo.set_active_id(Some(&cur_out_cfg));
-        // Size presets derive from the selected output's logical height and
-        // rebuild when the output choice changes.
-        let size_combo = gtk4::ComboBoxText::new();
-        let cur_h = get_i64(&cfg, "thumbnail_height", 140);
-        {
-            let size_c = size_combo.clone();
-            let outs_c = outs.clone();
-            let cfg_c = cfg.clone();
-            out_combo.connect_active_id_notify(move |c| {
-                let name = c.active_id().unwrap_or_else(|| "auto".into());
-                fill_size_combo(
-                    &size_c,
-                    output_height(&outs_c, &name),
-                    get_i64(&cfg_c, "thumbnail_height", 140),
-                );
-            });
-        }
-        fill_size_combo(&size_combo, output_height(&outs, &cur_out_cfg), cur_h);
-        disp_v.append(&row("Thumbnail size:", &size_combo));
-        let fps = gtk4::ComboBoxText::new();
-        for f in [1, 2, 3, 4, 5, 10, 15, 25, 30] {
-            fps.append(Some(&f.to_string()), &f.to_string());
-        }
-        fps.set_active_id(Some(&get_i64(&cfg, "refresh_fps", 5).to_string()));
-        disp_v.append(&row("Refresh rate (fps):", &fps));
-        disp_v.append(&row("Thumbnail output:", &out_combo));
         // Capture backend reported by the running overlay via
         // capture-status.json (written when buffer sets are allocated).
         // The overlay may not have written it yet when the dialog opens,
@@ -258,8 +235,57 @@ fn main() {
             );
         }
         disp_v.append(&row("Capture:", &backend_lbl));
+        let outs = fleetglass::ipc::outputs();
+        // Live EVE titles, shared by the paused-clients and hotkey lists.
+        let mut live_titles: Vec<String> = fleetglass::ipc::windows()
+            .iter()
+            .filter_map(|w| {
+                let t = w.get("title")?.as_str()?;
+                (t.starts_with("EVE - ") && w.get("id").is_some()).then(|| t.to_string())
+            })
+            .collect();
+        live_titles.sort();
+        live_titles.dedup();
+        let cur_out_cfg = get_str(&cfg, "thumbnail_output", "auto");
+        // Output picker: "auto" + enabled connector names from Umbriel IPC.
+        let out_combo = gtk4::ComboBoxText::new();
+        out_combo.append(Some("auto"), "auto");
+        for o in &outs {
+            if let Some(name) = o.get("name").and_then(|v| v.as_str()) {
+                if o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    out_combo.append(Some(name), name);
+                }
+            }
+        }
+        out_combo.set_active_id(Some(&cur_out_cfg));
+        // Size presets derive from the selected output's logical height and
+        // rebuild when the output choice changes.
+        let size_combo = gtk4::ComboBoxText::new();
+        let cur_h = get_i64(&cfg, "thumbnail_height", 140);
+        {
+            let size_c = size_combo.clone();
+            let outs_c = outs.clone();
+            let cfg_c = cfg.clone();
+            out_combo.connect_active_id_notify(move |c| {
+                let name = c.active_id().unwrap_or_else(|| "auto".into());
+                fill_size_combo(
+                    &size_c,
+                    output_height(&outs_c, &name),
+                    get_i64(&cfg_c, "thumbnail_height", 140),
+                );
+            });
+        }
+        fill_size_combo(&size_combo, output_height(&outs, &cur_out_cfg), cur_h);
+        disp_v.append(&row("Thumbnail size:", &size_combo));
+        let fps = gtk4::ComboBoxText::new();
+        for f in [1, 2, 3, 4, 5, 10, 15, 25, 30] {
+            fps.append(Some(&f.to_string()), &f.to_string());
+        }
+        fps.set_active_id(Some(&get_i64(&cfg, "refresh_fps", 5).to_string()));
+        disp_v.append(&row("Refresh rate (fps):", &fps));
+        disp_v.append(&row("Thumbnail output:", &out_combo));
         disp.set_child(Some(&disp_v));
-        outer.append(&disp);
+        left.append(&disp);
 
         // ---- Behavior ----
         let beh = frame("Behavior");
@@ -292,8 +318,125 @@ fn main() {
         zoom_scale.set_draw_value(true);
         zoom_scale.set_size_request(220, -1);
         beh_v.append(&row("Zoom factor:", &zoom_scale));
+
+        let pause_gesture = check(
+            "Right-click thumbnail to pause/unpause",
+            get_bool(&cfg, "pause_on_rightclick", true),
+        );
+        beh_v.append(&check_row(&pause_gesture));
         beh.set_child(Some(&beh_v));
-        outer.append(&beh);
+        left.append(&beh);
+
+        // ---- Clients ----
+        // One row per known EVE title (live windows first, then titles
+        // already present in hotkey_keys/paused_clients): the Pause
+        // checkbox freezes the thumbnail, the key dropdown assigns the
+        // hotkey digit ("Auto" lets the overlay pick the lowest free
+        // one; picking a taken digit steals it back to Auto).
+        let hotkey_keys = cfg
+            .get("hotkey_keys")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let paused_set: std::collections::HashSet<String> = cfg
+            .get("paused_clients")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut stale: Vec<String> = hotkey_keys
+            .keys()
+            .map(String::as_str)
+            .chain(paused_set.iter().map(String::as_str))
+            .filter(|t| !live_titles.iter().any(|l| l == t))
+            .map(String::from)
+            .collect();
+        stale.sort();
+        stale.dedup();
+        let all_clients: Vec<String> = live_titles.iter().cloned().chain(stale).collect();
+
+        let client_rows =
+            Rc::new(RefCell::new(Vec::<(String, gtk4::CheckButton, gtk4::ComboBoxText)>::new()));
+        if !all_clients.is_empty() {
+            let cli = frame("Clients");
+            let cli_v = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            let hint = gtk4::Label::new(Some(
+                "Pause freezes the thumbnail; keys set the hotkey digit.",
+            ));
+            hint.set_halign(gtk4::Align::Start);
+            hint.set_margin_start(10);
+            hint.set_margin_top(4);
+            hint.set_opacity(0.65);
+            cli_v.append(&hint);
+            let scroll = gtk4::ScrolledWindow::new();
+            scroll.set_vexpand(true);
+            scroll.set_size_request(-1, 160);
+            scroll.set_hscrollbar_policy(gtk4::PolicyType::Never);
+            let list = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            for title in &all_clients {
+                let r = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                r.set_margin_start(10);
+                r.set_margin_end(10);
+                let lbl = gtk4::Label::new(Some(title));
+                lbl.set_halign(gtk4::Align::Start);
+                lbl.set_hexpand(true);
+                lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                lbl.set_width_chars(14);
+                let cb = gtk4::CheckButton::with_label("Pause");
+                cb.set_active(paused_set.contains(title));
+                let combo = gtk4::ComboBoxText::new();
+                combo.append(Some("auto"), "Auto");
+                for d in 1..=9u8 {
+                    combo.append(Some(&d.to_string()), &d.to_string());
+                }
+                let own_title = title.clone();
+                let rows = client_rows.clone();
+                combo.connect_active_id_notify(move |c| {
+                    let Some(id) = c.active_id() else { return };
+                    if id == "auto" {
+                        return;
+                    }
+                    for (t, _, o) in rows.borrow().iter() {
+                        if *t != own_title && o.active_id().as_deref() == Some(id.as_str()) {
+                            o.set_active_id(Some("auto"));
+                        }
+                    }
+                });
+                let digit = hotkey_keys
+                    .get(title)
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if (1..=9).contains(&digit) {
+                    combo.set_active_id(Some(&digit.to_string()));
+                } else {
+                    combo.set_active_id(Some("auto"));
+                }
+                client_rows
+                    .borrow_mut()
+                    .push((title.clone(), cb.clone(), combo.clone()));
+                r.append(&lbl);
+                r.append(&cb);
+                r.append(&combo);
+                list.append(&r);
+            }
+            scroll.set_child(Some(&list));
+            cli_v.append(&scroll);
+            cli.set_child(Some(&cli_v));
+            cli.set_vexpand(true);
+            right.append(&cli);
+        } else {
+            let cli = frame("Clients");
+            let none = gtk4::Label::new(Some("No EVE clients detected."));
+            none.set_halign(gtk4::Align::Start);
+            none.set_margin_start(10);
+            none.set_margin_top(8);
+            none.set_opacity(0.65);
+            cli.set_child(Some(&none));
+            right.append(&cli);
+        }
 
         // ---- Hotkeys ----
         let hk = frame("Global hotkeys");
@@ -310,7 +453,7 @@ fn main() {
         mods_combo.set_active_id(Some(&cur_mods));
         hk_v.append(&row("Modifiers:", &mods_combo));
         hk.set_child(Some(&hk_v));
-        outer.append(&hk);
+        left.append(&hk);
 
         // ---- Appearance ----
         let app = frame("Appearance");
@@ -321,7 +464,7 @@ fn main() {
         color_entry.set_text(&get_str(&cfg, "active_border_color", "#00FF00"));
         app_v.append(&row("Active border color:", &color_entry));
         app.set_child(Some(&app_v));
-        outer.append(&app);
+        left.append(&app);
 
         // ---- Buttons ----
         let btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -345,10 +488,11 @@ fn main() {
                 grid_spin.clone(), zoom_scale.clone(), color_entry.clone(),
                 mods_combo.clone(),
             );
-            let (ha, zh, sg, es, so, aot, hk, hko) = (
+            let client_rows_c = client_rows.clone();
+            let (ha, zh, sg, es, so, aot, hk, hko, pg) = (
                 hide_active.clone(), zoom_hover.clone(), snap_grid.clone(),
                 edge_snap.clone(), show_overlay.clone(), always_on_top.clone(),
-                hotkeys.clone(), hk_overlay.clone(),
+                hotkeys.clone(), hk_overlay.clone(), pause_gesture.clone(),
             );
             move || {
                 let mut v = load_config();
@@ -383,8 +527,30 @@ fn main() {
                 set(m, "always_on_top", json!(aot.is_active()));
                 set(m, "hotkeys_enabled", json!(hk.is_active()));
                 set(m, "show_hotkey_overlay", json!(hko.is_active()));
+                set(m, "pause_on_rightclick", json!(pg.is_active()));
                 if let Some(id) = mods_c.active_id() {
                     set(m, "hotkey_mods", json!(id.to_string()));
+                }
+                // Only rewrite the per-client maps when the dialog actually
+                // listed clients; an empty roster must not wipe them.
+                if !client_rows_c.borrow().is_empty() {
+                    let mut hk_map = serde_json::Map::new();
+                    let mut paused: Vec<String> = Vec::new();
+                    for (title, cb, combo) in client_rows_c.borrow().iter() {
+                        if cb.is_active() {
+                            paused.push(title.clone());
+                        }
+                        if let Some(id) = combo.active_id() {
+                            if id != "auto" {
+                                if let Ok(d) = id.parse::<u64>() {
+                                    hk_map.insert(title.clone(), json!(d));
+                                }
+                            }
+                        }
+                    }
+                    paused.sort();
+                    set(m, "hotkey_keys", Value::Object(hk_map));
+                    set(m, "paused_clients", json!(paused));
                 }
                 set(m, "grid_size", json!(grid.value() as i64));
                 set(m, "zoom_factor", json!(zoom.value()));

@@ -39,7 +39,7 @@ use protocols::zwlr_layer_surface_v1::{
 };
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{mpsc, OnceLock};
 use std::os::fd::AsRawFd;
@@ -91,6 +91,15 @@ struct Settings {
     /// Modifier set for global hotkeys, Umbriel trigger grammar
     /// (e.g. "CTRL+ALT", "CTRL", "CTRL+SHIFT").
     hotkey_mods: String,
+    /// Persistent title -> hotkey digit (1-9) assignments. Digits stick
+    /// to the character across window open/close and reordering; entries
+    /// for absent titles are kept so a returning client keeps its digit.
+    hotkey_keys: HashMap<String, u8>,
+    /// Titles whose thumbnails are frozen: the last frame stays on
+    /// screen and no capture frames are requested until unpaused.
+    paused_clients: HashSet<String>,
+    /// Right-click on a thumbnail toggles its paused state.
+    pause_on_rightclick: bool,
 }
 
 impl Default for Settings {
@@ -112,6 +121,9 @@ impl Default for Settings {
             hotkeys_enabled: true,
             show_hotkey_overlay: true,
             hotkey_mods: "CTRL+ALT".to_string(),
+            hotkey_keys: HashMap::new(),
+            paused_clients: HashSet::new(),
+            pause_on_rightclick: true,
         }
     }
 }
@@ -147,6 +159,47 @@ fn save_positions(positions: &HashMap<String, (f64, f64)>) -> Option<String> {
         pos.insert(k.clone(), serde_json::json!([x.round() as i64, y.round() as i64]));
     }
     v["thumbnail_positions"] = Value::Object(pos);
+    if let Ok(s) = serde_json::to_string_pretty(&v) {
+        if std::fs::write(&path, &s).is_ok() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Persist title->hotkey-digit assignments into config.json, preserving
+/// every other key (same rewrite pattern as save_positions).
+fn save_hotkey_keys(keys: &HashMap<String, u8>) -> Option<String> {
+    let path = fleetglass::config_dir().join("config.json").to_string_lossy().to_string();
+    let mut v: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut entries: Vec<(&String, &u8)> = keys.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut obj = serde_json::Map::new();
+    for (k, d) in entries {
+        obj.insert(k.clone(), serde_json::json!(*d));
+    }
+    v["hotkey_keys"] = Value::Object(obj);
+    if let Ok(s) = serde_json::to_string_pretty(&v) {
+        if std::fs::write(&path, &s).is_ok() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Persist the paused-client title set into config.json (sorted array).
+fn save_paused_clients(paused: &HashSet<String>) -> Option<String> {
+    let path = fleetglass::config_dir().join("config.json").to_string_lossy().to_string();
+    let mut v: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut list: Vec<&String> = paused.iter().collect();
+    list.sort();
+    v["paused_clients"] = serde_json::json!(list);
     if let Ok(s) = serde_json::to_string_pretty(&v) {
         if std::fs::write(&path, &s).is_ok() {
             return Some(s);
@@ -219,6 +272,26 @@ fn settings_from_str(text: &str) -> Settings {
         if !m.is_empty() {
             s.hotkey_mods = m.to_uppercase();
         }
+    }
+    if let Some(keys) = get("hotkey_keys") {
+        if let Value::Object(map) = keys {
+            for (k, val) in map {
+                if let Some(d) = val.as_u64() {
+                    if (1..=9).contains(&d) {
+                        s.hotkey_keys.insert(k.clone(), d as u8);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(arr) = get("paused_clients").and_then(|v| v.as_array()) {
+        s.paused_clients = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+    }
+    if let Some(b) = get("pause_on_rightclick").and_then(|v| v.as_bool()) {
+        s.pause_on_rightclick = b;
     }
     if let Some(pos) = get("thumbnail_positions") {
         if let Value::Object(map) = pos {
@@ -1020,6 +1093,14 @@ fn handle_pointer_event(state: &mut ClientState, _pointer: &wl_pointer::WlPointe
                     .as_ref()
                     .and_then(|id| inner.thumb_by_surface.get(id).copied());
                 if let Some(i) = idx {
+                    // Right-click toggles the client's frozen state; no
+                    // drag, no focus change. (Modifier state is not
+                    // available: wl_keyboard only reports modifiers to the
+                    // keyboard-focused client, and our layer surfaces
+                    // never take focus.)
+                    if button == 0x111 && inner.settings.pause_on_rightclick {
+                        toggle_pause(&mut inner, i);
+                    } else {
                     let middle = button == 0x112; // BTN_MIDDLE
                     inner.pointer_btn = Some((button, middle));
                     inner.drag_thumb = Some((i, middle));
@@ -1036,6 +1117,7 @@ fn handle_pointer_event(state: &mut ClientState, _pointer: &wl_pointer::WlPointe
                         rx: t.x,
                         ry: t.y,
                     });
+                    }
                 }
             } else {
                 // Release: finalize whichever thumb owns the drag, regardless
@@ -1306,6 +1388,7 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
         label: None,
         label_key: String::new(),
         hidden: false,
+        paused: false,
         hide_buf: None,
         input_region: None,
         drag_region: None,
@@ -1652,6 +1735,59 @@ fn apply_windows_snapshot(state: &ClientState, qh: &QueueHandle<ClientState>, wi
     let active = state.inner.borrow().active_window.clone();
     let mut inner = state.inner.borrow_mut();
     update_focus_state(&mut inner, active, qh);
+    reconcile_hotkeys(&mut inner);
+}
+
+/// Give every thumbnail a stable hotkey digit, keyed by title so it
+/// survives window open/close, reordering, and restarts. Entries for
+/// absent titles stay reserved; once all 9 digits are taken, extra
+/// clients simply get no digit.
+fn reconcile_hotkeys(inner: &mut Inner) {
+    let titles: Vec<String> = inner.thumbs.iter().map(|t| t.title.clone()).collect();
+    if assign_hotkey_digits(&titles, &mut inner.settings.hotkey_keys) {
+        if let Some(s) = save_hotkey_keys(&inner.settings.hotkey_keys) {
+            inner.cfg_text = s;
+        }
+        eprintln!("[hotkeys] digit assignments: {:?}", inner.settings.hotkey_keys);
+    }
+}
+
+/// Assign the lowest free digit (1-9) to each title missing one, in
+/// order. Existing assignments are never changed and digits reserved by
+/// absent titles stay taken, unless every digit is taken: then a digit
+/// held by an absent title is evicted (deterministically) so live
+/// clients always get one. Returns true if anything was assigned.
+fn assign_hotkey_digits(titles: &[String], keys: &mut HashMap<String, u8>) -> bool {
+    let live: std::collections::HashSet<&str> =
+        titles.iter().map(String::as_str).collect();
+    let mut assigned = false;
+    for title in titles {
+        if keys.contains_key(title) {
+            continue;
+        }
+        let used: Vec<u8> = keys.values().copied().collect();
+        if let Some(d) = (1u8..=9).find(|d| !used.contains(d)) {
+            keys.insert(title.clone(), d);
+            assigned = true;
+            continue;
+        }
+        // All 9 digits taken. Evict the alphabetically-first absent
+        // title's digit; a returning client then competes for a free
+        // slot like any newcomer.
+        let mut absent: Vec<(&String, u8)> = keys
+            .iter()
+            .filter(|(k, _)| !live.contains(k.as_str()))
+            .map(|(k, v)| (k, *v))
+            .collect();
+        absent.sort();
+        if let Some((victim, d)) = absent.into_iter().next() {
+            let victim = victim.clone();
+            keys.remove(&victim);
+            keys.insert(title.clone(), d);
+            assigned = true;
+        }
+    }
+    assigned
 }
 
 /// Apply active-border + hide_active_client state to all thumbnails.
@@ -1762,7 +1898,7 @@ fn bind_initial_globals(
 // ---------------------------------------------------------------------------
 
 /// (shortcut id, description, key) — triggers are built from the configured
-/// modifier set: arrows cycle, digits focus by on-screen order.
+/// modifier set: arrows cycle, digits focus the client assigned that digit.
 const HK_BINDINGS: &[(&str, &str, &str)] = &[
     ("cycle-next", "Cycle to next EVE client", "Right"),
     ("cycle-prev", "Cycle to previous EVE client", "Left"),
@@ -1909,8 +2045,9 @@ fn destroy_hotkeys(inner: &mut Inner) {
     }
 }
 
-/// Thumbnail indices in on-screen order (x, then y) — the single source of
-/// truth for hotkey numbering AND arrow cycling, matching the Python app.
+/// Thumbnail indices in on-screen order (x, then y) — the ordering for
+/// arrow-key cycling. Digit hotkeys use the persistent title->digit map
+/// instead, so they survive reordering.
 fn thumb_order(inner: &Inner) -> Vec<usize> {
     let mut order: Vec<usize> = (0..inner.thumbs.len()).collect();
     order.sort_by(|&a, &b| {
@@ -1928,7 +2065,7 @@ fn thumb_order(inner: &Inner) -> Vec<usize> {
     order
 }
 
-/// Recompute each thumbnail's Ctrl+Alt+N badge from its on-screen rank.
+/// Recompute each thumbnail's hotkey badge from its assigned digit.
 /// Runs every tick; string compares make steady-state cost trivial.
 /// "CTRL+ALT" -> "Ctrl+Alt" for badge text.
 fn hk_mods_display(mods: &str) -> String {
@@ -1947,13 +2084,22 @@ fn hk_mods_display(mods: &str) -> String {
 fn refresh_hotkey_labels(inner: &mut Inner) {
     let enabled = inner.settings.hotkeys_enabled && inner.settings.show_hotkey_overlay;
     let mods = hk_mods_display(&inner.settings.hotkey_mods);
-    for (rank, &i) in thumb_order(inner).iter().enumerate() {
-        let label = if enabled && rank < 9 {
-            format!("{mods}+{}", rank + 1)
+    for t in inner.thumbs.iter_mut() {
+        let paused = inner.settings.paused_clients.contains(&t.title);
+        if t.paused != paused {
+            t.paused = paused;
+            t.chrome_key = None; // force chrome rebuild for dim/PILL
+        }
+        let label = if enabled {
+            inner
+                .settings
+                .hotkey_keys
+                .get(&t.title)
+                .map(|d| format!("{mods}+{d}"))
+                .unwrap_or_default()
         } else {
             String::new()
         };
-        let t = &mut inner.thumbs[i];
         if t.hotkey != label {
             t.hotkey = label;
             t.chrome_key = None; // force chrome rebuild to draw/clear the bar
@@ -1961,9 +2107,9 @@ fn refresh_hotkey_labels(inner: &mut Inner) {
     }
 }
 
-/// Focus the client a shortcut id refers to. Ordering matches the Python
-/// app: thumbnails sorted by on-screen position (x, then y); digits are
-/// 1-based into that order, arrows cycle relative to the active client.
+/// Focus the client a shortcut id refers to. Digits resolve through the
+/// persistent title->digit map (stable across reordering); arrows cycle
+/// thumbnails in on-screen order relative to the active client.
 fn fire_hotkey(inner: &mut Inner, id: &str) {
     // Auto-repeat guard: one switch per 250 ms.
     let now = Instant::now();
@@ -1994,15 +2140,44 @@ fn fire_hotkey(inner: &mut Inner, id: &str) {
             }
         }
     } else if let Some(rest) = id.strip_prefix("index-") {
-        match rest.parse::<usize>() {
-            Ok(i) if i < ids.len() => ids[i].clone(),
-            _ => return,
+        // index-N focuses whichever live thumbnail owns digit N+1.
+        match rest.parse::<usize>().ok().filter(|i| *i < 9) {
+            Some(i) => {
+                let digit = (i + 1) as u8;
+                match inner
+                    .thumbs
+                    .iter()
+                    .find(|t| inner.settings.hotkey_keys.get(&t.title) == Some(&digit))
+                {
+                    Some(t) => t.window_id.clone(),
+                    None => return,
+                }
+            }
+            None => return,
         }
     } else {
         return;
     };
     eprintln!("[hotkey] {id} -> {target}");
     ipc_mod::window_focus(&target);
+}
+
+/// Flip thumb i's paused state (persisted per title) and repaint chrome.
+fn toggle_pause(inner: &mut Inner, i: usize) {
+    let Some(t) = inner.thumbs.get(i) else { return };
+    let title = t.title.clone();
+    if !inner.settings.paused_clients.remove(&title) {
+        inner.settings.paused_clients.insert(title.clone());
+    }
+    let paused = inner.settings.paused_clients.contains(&title);
+    if let Some(t) = inner.thumbs.get_mut(i) {
+        t.paused = paused;
+        t.chrome_key = None;
+    }
+    if let Some(s) = save_paused_clients(&inner.settings.paused_clients) {
+        inner.cfg_text = s;
+    }
+    eprintln!("[pause] {} {}", if paused { "froze" } else { "resumed" }, title);
 }
 
 /// Drain fired shortcut ids and dispatch them.
@@ -2319,9 +2494,14 @@ fn main() -> Result<(), String> {
         {
             let refresh = Duration::from_millis(state.inner.borrow().settings.refresh_ms);
             let mut inner = state.inner.borrow_mut();
+            let inner = &mut *inner;
             let mut new_frames: Vec<(ObjectId, usize)> = Vec::new();
             for (i, t) in inner.thumbs.iter_mut().enumerate() {
-                if t.hidden || t.minimized || now < t.next_req {
+                if t.hidden
+                    || t.minimized
+                    || inner.settings.paused_clients.contains(&t.title)
+                    || now < t.next_req
+                {
                     continue;
                 }
                 let requested = if let Some(cap) = t.capture.as_mut() {
@@ -2664,5 +2844,109 @@ mod tests {
         assert_eq!(hk_mods_display("CTRL+ALT"), "Ctrl+Alt");
         assert_eq!(hk_mods_display("CTRL"), "Ctrl");
         assert_eq!(hk_mods_display("ctrl+shift"), "Ctrl+Shift");
+    }
+
+    fn titles(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn hotkey_digits_assign_lowest_free() {
+        let mut keys = HashMap::new();
+        assert!(assign_hotkey_digits(&titles(&["A", "B", "C"]), &mut keys));
+        assert_eq!(keys["A"], 1);
+        assert_eq!(keys["B"], 2);
+        assert_eq!(keys["C"], 3);
+        // Second run is a no-op.
+        assert!(!assign_hotkey_digits(&titles(&["A", "B", "C"]), &mut keys));
+    }
+
+    #[test]
+    fn hotkey_digits_stick_to_titles() {
+        let mut keys = HashMap::new();
+        assign_hotkey_digits(&titles(&["A", "B", "C"]), &mut keys);
+        // "A" closes, "D" opens: D gets the lowest free digit (1 is still
+        // reserved by absent "A", so D takes 4? no: A's digit stays
+        // reserved, lowest free is 4).
+        assign_hotkey_digits(&titles(&["B", "C", "D"]), &mut keys);
+        assert_eq!(keys["B"], 2);
+        assert_eq!(keys["C"], 3);
+        assert_eq!(keys["D"], 4);
+        assert_eq!(keys["A"], 1);
+        // "A" returns: keeps its original digit.
+        assign_hotkey_digits(&titles(&["A", "B", "C", "D"]), &mut keys);
+        assert_eq!(keys["A"], 1);
+    }
+
+    #[test]
+    fn hotkey_digits_fill_gaps() {
+        let mut keys = HashMap::new();
+        keys.insert("X".to_string(), 5);
+        assign_hotkey_digits(&titles(&["Y", "Z"]), &mut keys);
+        assert_eq!(keys["Y"], 1);
+        assert_eq!(keys["Z"], 2);
+    }
+
+    #[test]
+    fn hotkey_digits_cap_at_nine() {
+        let mut keys = HashMap::new();
+        let many: Vec<String> = (0..12).map(|i| format!("T{i}")).collect();
+        assign_hotkey_digits(&many, &mut keys);
+        assert_eq!(keys.len(), 9);
+        assert!(keys.values().all(|d| (1..=9).contains(d)));
+        // A 10th distinct title gets nothing.
+        assert!(!keys.contains_key("T9"));
+        assert!(!keys.contains_key("T10"));
+        assert!(!keys.contains_key("T11"));
+    }
+
+    #[test]
+    fn hotkey_digits_evict_absent_when_full() {
+        // 9 stale titles hold every digit; a live client must still get
+        // one, taken from the alphabetically-first absent title.
+        let mut keys = HashMap::new();
+        for (i, name) in ["Gone A", "Gone B", "Gone C", "Gone D", "Gone E",
+                          "Gone F", "Gone G", "Gone H", "Gone I"]
+            .iter()
+            .enumerate()
+        {
+            keys.insert(name.to_string(), (i + 1) as u8);
+        }
+        assert!(assign_hotkey_digits(&titles(&["Live"]), &mut keys));
+        assert_eq!(keys["Live"], 1);
+        assert!(!keys.contains_key("Gone A"));
+        assert_eq!(keys.len(), 9);
+        // When every digit is held by a live title, a 10th live client
+        // gets nothing rather than evicting a live assignment.
+        let mut keys2 = HashMap::new();
+        let live9: Vec<String> = (1..=9).map(|i| format!("Live{i}")).collect();
+        for (i, name) in live9.iter().enumerate() {
+            keys2.insert(name.clone(), (i + 1) as u8);
+        }
+        let mut all = live9.clone();
+        all.push("New".to_string());
+        assert!(!assign_hotkey_digits(&all, &mut keys2));
+        assert!(!keys2.contains_key("New"));
+    }
+
+    #[test]
+    fn hotkey_keys_parse_from_config() {
+        let s = settings_from_str(
+            r#"{"hotkey_keys": {"EVE - A": 2, "EVE - B": 7, "bad": 12, "worse": "x"}}"#,
+        );
+        assert_eq!(s.hotkey_keys["EVE - A"], 2);
+        assert_eq!(s.hotkey_keys["EVE - B"], 7);
+        assert_eq!(s.hotkey_keys.len(), 2); // out-of-range/non-int dropped
+    }
+
+    #[test]
+    fn paused_clients_parse_from_config() {
+        let s = settings_from_str(
+            r#"{"paused_clients": ["EVE - A", "EVE - B", 3, null]}"#,
+        );
+        assert!(s.paused_clients.contains("EVE - A"));
+        assert!(s.paused_clients.contains("EVE - B"));
+        assert_eq!(s.paused_clients.len(), 2); // non-strings dropped
+        assert!(settings_from_str("{}").paused_clients.is_empty());
     }
 }
