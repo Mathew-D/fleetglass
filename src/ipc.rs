@@ -77,6 +77,13 @@ pub fn capture_scale(id: &str, scale: f32) {
     }));
 }
 
+fn window_event_entries(msg: &Value) -> Option<Vec<Value>> {
+    let data = msg.get("data")?;
+    data.as_array()
+        .or_else(|| data.get("windows").and_then(Value::as_array))
+        .cloned()
+}
+
 /// Spawn a thread streaming `windows` snapshots; events arrive as `Value`s
 /// on the returned receiver (the `data` payload of each event). The second
 /// return value is an eventfd signalled on every snapshot so the main loop
@@ -102,14 +109,10 @@ pub fn subscribe_windows() -> (mpsc::Receiver<Vec<Value>>, i32) {
                         Err(_) => continue,
                     };
                     if msg.get("event").and_then(|e| e.as_str()) == Some("windows") {
-                        let entries = msg
-                            .get("data")
-                            .and_then(|d| {
-                                d.as_array().cloned().or_else(|| {
-                                    d.get("windows").and_then(|w| w.as_array().cloned())
-                                })
-                            })
-                            .unwrap_or_default();
+                        let Some(entries) = window_event_entries(&msg) else {
+                            eprintln!("[ipc] invalid windows snapshot");
+                            continue;
+                        };
                         if tx.send(entries).is_err() {
                             return Ok(());
                         }
@@ -132,4 +135,17 @@ pub fn subscribe_windows() -> (mpsc::Receiver<Vec<Value>>, i32) {
         }
     });
     (rx, evt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_events_distinguish_empty_snapshots_from_invalid_payloads() {
+        assert_eq!(window_event_entries(&json!({"data": []})), Some(vec![]));
+        assert_eq!(window_event_entries(&json!({"data": {"windows": []}})), Some(vec![]));
+        assert_eq!(window_event_entries(&json!({"data": {}})), None);
+        assert_eq!(window_event_entries(&json!({})), None);
+    }
 }

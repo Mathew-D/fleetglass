@@ -203,6 +203,25 @@ pub fn union_damage(rects: &[DamageRect]) -> Option<DamageRect> {
     })
 }
 
+/// Keep accumulated damage bounded while conservatively covering all changes.
+pub fn accumulate_damage(accum: &mut Vec<DamageRect>, damage: &[DamageRect], buffer_used: bool) {
+    if !buffer_used {
+        return;
+    }
+    if accum.len().saturating_add(damage.len()) > 16 {
+        let union = match (union_damage(accum), union_damage(damage)) {
+            (Some(a), Some(b)) => union_damage(&[a, b]),
+            (a, b) => a.or(b),
+        };
+        accum.clear();
+        if let Some(rect) = union {
+            accum.push(rect);
+        }
+    } else {
+        accum.extend_from_slice(damage);
+    }
+}
+
 /// Drop rects that would trip invalid_buffer_damage (negative origin,
 /// non-positive size) and clip them to the buffer bounds.
 pub fn clamp_damage(rects: &[DamageRect], w: i32, h: i32) -> Vec<DamageRect> {
@@ -255,6 +274,23 @@ pub fn request_damage(
     Some(rects)
 }
 
+#[derive(Default)]
+pub struct CaptureConstraints {
+    pub buf_size: Option<(u32, u32)>,
+    pub formats: Vec<wayland_client::WEnum<wl_shm::Format>>,
+    pub dmabuf_device: Option<u64>,
+    pub dmabuf_formats: Vec<(u32, Vec<u64>)>,
+    pub done: bool,
+}
+
+impl CaptureConstraints {
+    pub fn begin_event(&mut self) {
+        if self.done {
+            *self = Self::default();
+        }
+    }
+}
+
 /// Per-window capture session: protocol objects plus frame state.
 pub struct Capture {
     pub deps: CaptureDeps,
@@ -265,18 +301,14 @@ pub struct Capture {
     pub bufs: Vec<CapBuf>,
     pub buf_w: u32,
     pub buf_h: u32,
-    /// Constraint accumulation (set by session events in dispatch).
-    pub c_buf_size: Option<(u32, u32)>,
-    pub c_formats: Vec<wayland_client::WEnum<wl_shm::Format>>,
-    /// dma-buf constraints: dev_t of the required DRM device and the
-    /// (format, modifiers) pairs the compositor accepts.
-    pub c_dmabuf_device: Option<u64>,
-    pub c_dmabuf_formats: Vec<(u32, Vec<u64>)>,
-    pub c_done: bool,
+    pub constraints: CaptureConstraints,
+    pub needs_reallocation: bool,
+    pub stopped: bool,
     /// Frame state.
     pub pending: bool,
     /// When the in-flight frame was requested (latency measurement).
     pub req_at: Option<Instant>,
+    pub pending_wait_logged: bool,
     pub ready: bool,
     pub failed: Option<String>,
     /// In-flight frame proxy (destroyed on respawn; events route by id).
@@ -320,13 +352,12 @@ impl Capture {
             bufs: Vec::new(),
             buf_w: 0,
             buf_h: 0,
-            c_buf_size: None,
-            c_formats: Vec::new(),
-            c_dmabuf_device: None,
-            c_dmabuf_formats: Vec::new(),
-            c_done: false,
+            constraints: CaptureConstraints::default(),
+            needs_reallocation: false,
+            stopped: false,
             pending: false,
             req_at: None,
+            pending_wait_logged: false,
             ready: false,
             failed: None,
             active_frame: None,
@@ -357,6 +388,7 @@ impl Capture {
         }
         self.pending = true;
         self.req_at = Some(Instant::now());
+        self.pending_wait_logged = false;
         self.ready = false;
         self.failed = None;
         self.ready_buf = usize::MAX;
@@ -426,6 +458,26 @@ mod tests {
     }
 
     #[test]
+    fn new_constraint_batch_discards_old_formats_and_device() {
+        let mut constraints = CaptureConstraints {
+            buf_size: Some((100, 50)),
+            formats: vec![wayland_client::WEnum::Value(wl_shm::Format::Xrgb8888)],
+            dmabuf_device: Some(1),
+            dmabuf_formats: vec![(1, vec![0])],
+            done: true,
+        };
+        constraints.begin_event();
+        constraints.buf_size = Some((200, 100));
+        constraints.begin_event();
+        constraints.formats.push(wayland_client::WEnum::Value(wl_shm::Format::Argb8888));
+        assert_eq!(constraints.buf_size, Some((200, 100)));
+        assert_eq!(constraints.formats, vec![wayland_client::WEnum::Value(wl_shm::Format::Argb8888)]);
+        assert_eq!(constraints.dmabuf_device, None);
+        assert!(constraints.dmabuf_formats.is_empty());
+        assert!(!constraints.done);
+    }
+
+    #[test]
     fn union_damage_empty_is_none() {
         assert_eq!(union_damage(&[]), None);
         // Zero/negative-area rects don't count as damage.
@@ -450,6 +502,45 @@ mod tests {
         assert_eq!(
             union_damage(&[r(0, 0, 5, 5), r(20, 30, 5, 5)]),
             Some(r(0, 0, 25, 35))
+        );
+    }
+
+    #[test]
+    fn accumulated_damage_is_bounded_and_covers_all_changes() {
+        let mut accum = Vec::new();
+        for x in 0..1000 {
+            accumulate_damage(&mut accum, &[r(x, 0, 1, 1)], true);
+            assert!(accum.len() <= 16);
+        }
+        assert_eq!(union_damage(&accum), Some(r(0, 0, 1000, 1)));
+        assert_eq!(
+            request_damage(true, true, &accum, 1000, 1).map(|d| union_damage(&d)),
+            Some(Some(r(0, 0, 1000, 1)))
+        );
+    }
+
+    #[test]
+    fn accumulated_damage_coalesces_large_batches() {
+        let mut accum = vec![r(20, 10, 5, 5)];
+        let damage: Vec<_> = (0..100).map(|x| r(x, 0, 1, 1)).collect();
+        accumulate_damage(&mut accum, &damage, true);
+        assert_eq!(accum, vec![r(0, 0, 100, 15)]);
+        assert!(accum.capacity() < damage.len());
+    }
+
+    #[test]
+    fn unused_buffer_skips_accumulation_until_first_capture() {
+        let mut accum = Vec::new();
+        for _ in 0..1000 {
+            accumulate_damage(&mut accum, &[r(1, 2, 3, 4)], false);
+        }
+        assert!(accum.is_empty());
+        assert_eq!(request_damage(false, true, &accum, 100, 100), None);
+
+        accumulate_damage(&mut accum, &[r(1, 2, 3, 4)], true);
+        assert_eq!(
+            request_damage(true, true, &accum, 100, 100),
+            Some(vec![r(1, 2, 3, 4)])
         );
     }
 

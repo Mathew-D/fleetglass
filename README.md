@@ -60,6 +60,10 @@ The settings dialog's Display section also shows the active capture
 backend. The overlay reports it in
 `~/.config/fleetglass/capture-status.json` whenever capture buffers are
 allocated: `dmabuf` (GPU, zero-copy) or `shm` (wl_shm fallback).
+If a window's capture constraints change, Fleetglass reallocates its
+buffers and resumes capture automatically. `PS_DEBUG=1` enables capture
+diagnostics, including a note when a frame has been pending for five
+seconds; a compositor may legitimately wait for the source to change.
 
 Global hotkeys go through Umbriel's shortcut manager: approved chords
 are stored in `~/.config/fleetglass/umbriel-shortcuts.json`, and the

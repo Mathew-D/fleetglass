@@ -21,7 +21,7 @@ use protocols::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignT
 use protocols::ext_foreign_toplevel_list_v1::{ExtForeignToplevelListV1, Event as TlEvent};
 use protocols::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
 use protocols::ext_image_copy_capture_frame_v1::{
-    Event as FrameEvent, ExtImageCopyCaptureFrameV1,
+    Event as FrameEvent, ExtImageCopyCaptureFrameV1, FailureReason,
 };
 use protocols::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1;
 use protocols::ext_image_copy_capture_session_v1::{
@@ -98,6 +98,10 @@ struct Settings {
     /// Titles whose thumbnails are frozen: the last frame stays on
     /// screen and no capture frames are requested until unpaused.
     paused_clients: HashSet<String>,
+    /// Optional account grouping: title -> account name. Clients in the
+    /// same account share one hotkey digit (they can never be online
+    /// together anyway, so the digit is unambiguous).
+    hotkey_groups: HashMap<String, String>,
     /// Right-click on a thumbnail toggles its paused state.
     pause_on_rightclick: bool,
 }
@@ -123,6 +127,7 @@ impl Default for Settings {
             hotkey_mods: "CTRL+ALT".to_string(),
             hotkey_keys: HashMap::new(),
             paused_clients: HashSet::new(),
+            hotkey_groups: HashMap::new(),
             pause_on_rightclick: true,
         }
     }
@@ -292,6 +297,17 @@ fn settings_from_str(text: &str) -> Settings {
     }
     if let Some(b) = get("pause_on_rightclick").and_then(|v| v.as_bool()) {
         s.pause_on_rightclick = b;
+    }
+    if let Some(groups) = get("hotkey_groups") {
+        if let Value::Object(map) = groups {
+            for (k, val) in map {
+                if let Some(g) = val.as_str() {
+                    if !g.is_empty() {
+                        s.hotkey_groups.insert(k.clone(), g.to_string());
+                    }
+                }
+            }
+        }
     }
     if let Some(pos) = get("thumbnail_positions") {
         if let Value::Object(map) = pos {
@@ -837,17 +853,22 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for ClientState {
         };
         let Some(t) = inner.thumbs.get_mut(idx) else { return };
         let Some(cap) = t.capture.as_mut() else { return };
+        if matches!(event, SessionEvent::BufferSize { .. } | SessionEvent::ShmFormat { .. }
+            | SessionEvent::DmabufDevice { .. } | SessionEvent::DmabufFormat { .. })
+        {
+            cap.constraints.begin_event();
+        }
         match event {
             SessionEvent::BufferSize { width, height } => {
-                cap.c_buf_size = Some((width, height));
+                cap.constraints.buf_size = Some((width, height));
             }
             SessionEvent::ShmFormat { format } => {
-                cap.c_formats.push(format);
+                cap.constraints.formats.push(format);
             }
             SessionEvent::DmabufDevice { device } => {
                 // dev_t marshalled as a native-endian u64 byte array.
                 if device.len() >= 8 {
-                    cap.c_dmabuf_device =
+                    cap.constraints.dmabuf_device =
                         Some(u64::from_ne_bytes(device[..8].try_into().unwrap()));
                 }
             }
@@ -857,13 +878,15 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for ClientState {
                     .chunks_exact(8)
                     .map(|c| u64::from_ne_bytes(c.try_into().unwrap()))
                     .collect();
-                cap.c_dmabuf_formats.push((format, mods));
+                cap.constraints.dmabuf_formats.push((format, mods));
             }
             SessionEvent::Done {} => {
-                cap.c_done = true;
-                eprintln!("[cap] constraints done thumb {idx}: buf_size={:?} formats={}", cap.c_buf_size, cap.c_formats.len());
+                cap.constraints.done = true;
+                cap.needs_reallocation |= !cap.bufs.is_empty();
+                eprintln!("[cap] constraints done thumb {idx}: buf_size={:?} formats={}", cap.constraints.buf_size, cap.constraints.formats.len());
             }
             SessionEvent::Stopped {} => {
+                cap.stopped = true;
                 eprintln!("[cap] session stopped");
             }
         }
@@ -932,6 +955,12 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for ClientState {
                             cap.bufs[cap.active_buf].state = capture::BufState::Free;
                         }
                         cap.frame_damage.clear();
+                        if reason == wayland_client::WEnum::Value(FailureReason::BufferConstraints) {
+                            cap.needs_reallocation = true;
+                        } else if reason == wayland_client::WEnum::Value(FailureReason::Stopped) {
+                            cap.stopped = true;
+                        }
+                        cap.req_at = None;
                         cap.failed = Some(format!("{reason:?}"));
                         eprintln!("[frame] FAILED thumb {idx}: {reason:?}");
                     }
@@ -1006,7 +1035,6 @@ fn handle_pointer_event(state: &mut ClientState, _pointer: &wl_pointer::WlPointe
                 if let Some(t) = inner.thumbs.get_mut(i) {
                     t.pointer_in = true;
                     t.hover = true;
-                    t.hover_leave_at = None;
                 }
             }
         }
@@ -1021,7 +1049,6 @@ fn handle_pointer_event(state: &mut ClientState, _pointer: &wl_pointer::WlPointe
                 if t.pointer_in {
                     t.pointer_in = false;
                     t.hover = false;
-                    t.hover_leave_at = Some(Instant::now());
                 }
             }
         }
@@ -1287,6 +1314,7 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
     {
         let empty = compositor.create_region(qh, ());
         content_surface.set_input_region(Some(&empty));
+        empty.destroy();
     }
 
     let surface = compositor.create_surface(qh, ());
@@ -1353,7 +1381,6 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
         minimized: false,
         active: false,
         hover: false,
-        hover_leave_at: None,
         content_surface: content_surface.clone(),
         content_layer: content_layer.clone(),
         content_layer_id: content_layer.id(),
@@ -1396,6 +1423,9 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
         next_req: Instant::now() + Duration::from_millis(((idx * 25) % 100) as u64),
         jitter_state: 0x9e3779b97f4a7c15u64.wrapping_add(idx as u64),
         last_frame: None,
+        last_presented_buf: None,
+        content_needs_refresh: true,
+        content_restore_pending: false,
     };
     inner.thumb_by_surface.insert(surface.id(), idx);
     inner.thumb_by_layer.insert(layer.id(), idx);
@@ -1423,6 +1453,29 @@ fn write_capture_status(backend: &str) {
     );
 }
 
+fn clear_capture_buffers(cap: &mut Capture) -> Option<ObjectId> {
+    let frame_id = cap.active_frame.take().map(|frame| {
+        let id = frame.id();
+        frame.destroy();
+        id
+    });
+    for mut b in cap.bufs.drain(..) {
+        b.storage.destroy_protocol();
+    }
+    cap.buf_w = 0;
+    cap.buf_h = 0;
+    cap.pending = false;
+    cap.ready = false;
+    cap.failed = None;
+    cap.req_at = None;
+    cap.pending_wait_logged = false;
+    cap.active_buf = usize::MAX;
+    cap.ready_buf = usize::MAX;
+    cap.frame_damage.clear();
+    cap.damage_tracked = false;
+    frame_id
+}
+
 fn respawn_capture(inner: &mut Inner, idx: usize, target_w: f64, qh: &QueueHandle<ClientState>) {
     let Some(deps) = inner
         .thumbs
@@ -1439,33 +1492,20 @@ fn respawn_capture(inner: &mut Inner, idx: usize, target_w: f64, qh: &QueueHandl
     let Some(t) = inner.thumbs.get_mut(idx) else { return };
     t.img_dirty = true;
     t.chrome_key = None;
+    t.last_frame = None;
+    t.last_presented_buf = None;
+    t.content_needs_refresh = true;
+    t.content_restore_pending = false;
     let Some(cap) = t.capture.as_mut() else { return };
-    if let Some(f) = cap.active_frame.take() {
-        let fid = f.id();
-        f.destroy();
+    if let Some(fid) = clear_capture_buffers(cap) {
         inner.frame_to_thumb.remove(&fid);
     }
     let old_session = cap.session.id();
     cap.session.destroy();
     cap.source.destroy();
-    for mut b in cap.bufs.drain(..) {
-        b.storage.destroy_protocol();
-    }
-    cap.buf_w = 0;
-    cap.buf_h = 0;
-    cap.c_buf_size = None;
-    cap.c_formats.clear();
-    cap.c_dmabuf_device = None;
-    cap.c_dmabuf_formats.clear();
-    cap.c_done = false;
-    cap.pending = false;
-    cap.ready = false;
-    cap.failed = None;
-    cap.req_at = None;
-    cap.active_buf = usize::MAX;
-    cap.ready_buf = usize::MAX;
-    cap.frame_damage.clear();
-    cap.damage_tracked = false;
+    cap.constraints = capture::CaptureConstraints::default();
+    cap.needs_reallocation = false;
+    cap.stopped = false;
     let source = deps.src_mgr.create_source(&deps.handle, qh, ());
     let session = deps.cap_mgr.create_session(
         &source,
@@ -1507,16 +1547,11 @@ fn teardown_capture(
     session_to_thumb: &mut HashMap<ObjectId, usize>,
     cap: &mut Capture,
 ) {
-    if let Some(f) = cap.active_frame.take() {
-        let fid = f.id();
-        f.destroy();
+    if let Some(fid) = clear_capture_buffers(cap) {
         frame_to_thumb.remove(&fid);
     }
     cap.session.destroy();
     cap.source.destroy();
-    for mut b in cap.bufs.drain(..) {
-        b.storage.destroy_protocol();
-    }
     session_to_thumb.remove(&cap.session.id());
 }
 
@@ -1625,6 +1660,10 @@ fn gone_indices(thumb_ids: &[String], live: &[String]) -> Vec<usize> {
         .filter(|(_, id)| !live.contains(*id))
         .map(|(i, _)| i)
         .collect()
+}
+
+fn latest_window_snapshot(rx: &mpsc::Receiver<Vec<Value>>) -> Option<Vec<Value>> {
+    rx.try_iter().last()
 }
 
 fn apply_windows_snapshot(state: &ClientState, qh: &QueueHandle<ClientState>, windows: &[Value]) {
@@ -1738,13 +1777,30 @@ fn apply_windows_snapshot(state: &ClientState, qh: &QueueHandle<ClientState>, wi
     reconcile_hotkeys(&mut inner);
 }
 
-/// Give every thumbnail a stable hotkey digit, keyed by title so it
-/// survives window open/close, reordering, and restarts. Entries for
-/// absent titles stay reserved; once all 9 digits are taken, extra
-/// clients simply get no digit.
+/// Effective hotkey assignment key for a title: clients grouped into an
+/// account share the group's digit (stored under "group:<acct>"), solo
+/// clients use their own title.
+fn hk_key(settings: &Settings, title: &str) -> String {
+    match settings.hotkey_groups.get(title) {
+        Some(g) if !g.is_empty() => format!("group:{g}"),
+        _ => title.to_string(),
+    }
+}
+
+/// Give every live hotkey key (solo title or account group) a stable
+/// digit. Digits stick across window open/close, reordering, and
+/// restarts; entries for absent keys stay reserved, and a digit held by
+/// an absent key is evicted only when all 9 are taken so live clients
+/// always win.
 fn reconcile_hotkeys(inner: &mut Inner) {
-    let titles: Vec<String> = inner.thumbs.iter().map(|t| t.title.clone()).collect();
-    if assign_hotkey_digits(&titles, &mut inner.settings.hotkey_keys) {
+    let mut keys: Vec<String> = Vec::new();
+    for t in &inner.thumbs {
+        let k = hk_key(&inner.settings, &t.title);
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    if assign_hotkey_digits(&keys, &mut inner.settings.hotkey_keys) {
         if let Some(s) = save_hotkey_keys(&inner.settings.hotkey_keys) {
             inner.cfg_text = s;
         }
@@ -1752,27 +1808,28 @@ fn reconcile_hotkeys(inner: &mut Inner) {
     }
 }
 
-/// Assign the lowest free digit (1-9) to each title missing one, in
-/// order. Existing assignments are never changed and digits reserved by
-/// absent titles stay taken, unless every digit is taken: then a digit
-/// held by an absent title is evicted (deterministically) so live
-/// clients always get one. Returns true if anything was assigned.
-fn assign_hotkey_digits(titles: &[String], keys: &mut HashMap<String, u8>) -> bool {
+/// Assign the lowest free digit (1-9) to each key missing one, in
+/// order. `keys` are effective assignment keys (titles or "group:<acct>").
+/// Existing assignments are never changed and digits reserved by absent
+/// keys stay taken, unless every digit is taken: then a digit held by an
+/// absent key is evicted (deterministically) so live clients always get
+/// one. Returns true if anything was assigned.
+fn assign_hotkey_digits(keys_in: &[String], keys: &mut HashMap<String, u8>) -> bool {
     let live: std::collections::HashSet<&str> =
-        titles.iter().map(String::as_str).collect();
+        keys_in.iter().map(String::as_str).collect();
     let mut assigned = false;
-    for title in titles {
-        if keys.contains_key(title) {
+    for key_name in keys_in {
+        if keys.contains_key(key_name) {
             continue;
         }
         let used: Vec<u8> = keys.values().copied().collect();
         if let Some(d) = (1u8..=9).find(|d| !used.contains(d)) {
-            keys.insert(title.clone(), d);
+            keys.insert(key_name.clone(), d);
             assigned = true;
             continue;
         }
         // All 9 digits taken. Evict the alphabetically-first absent
-        // title's digit; a returning client then competes for a free
+        // key's digit; a returning client then competes for a free
         // slot like any newcomer.
         let mut absent: Vec<(&String, u8)> = keys
             .iter()
@@ -1783,7 +1840,7 @@ fn assign_hotkey_digits(titles: &[String], keys: &mut HashMap<String, u8>) -> bo
         if let Some((victim, d)) = absent.into_iter().next() {
             let victim = victim.clone();
             keys.remove(&victim);
-            keys.insert(title.clone(), d);
+            keys.insert(key_name.clone(), d);
             assigned = true;
         }
     }
@@ -2091,10 +2148,11 @@ fn refresh_hotkey_labels(inner: &mut Inner) {
             t.chrome_key = None; // force chrome rebuild for dim/PILL
         }
         let label = if enabled {
+            let key = hk_key(&inner.settings, &t.title);
             inner
                 .settings
                 .hotkey_keys
-                .get(&t.title)
+                .get(&key)
                 .map(|d| format!("{mods}+{d}"))
                 .unwrap_or_default()
         } else {
@@ -2147,7 +2205,10 @@ fn fire_hotkey(inner: &mut Inner, id: &str) {
                 match inner
                     .thumbs
                     .iter()
-                    .find(|t| inner.settings.hotkey_keys.get(&t.title) == Some(&digit))
+                    .find(|t| {
+                        let key = hk_key(&inner.settings, &t.title);
+                        inner.settings.hotkey_keys.get(&key) == Some(&digit)
+                    })
                 {
                     Some(t) => t.window_id.clone(),
                     None => return,
@@ -2231,10 +2292,38 @@ fn apply_config_reload(
         apply_windows_snapshot(state, qh, windows);
         return;
     }
+    // Group/digit changes from the settings dialog need assignments
+    // without waiting for the next window snapshot.
+    reconcile_hotkeys(&mut inner);
     eprintln!("[config] reloaded: fps={} snap={} grid={} zoom={} hide_active={} overlay={}",
         1000 / inner.settings.refresh_ms.max(1), inner.settings.edge_snap,
         inner.settings.grid_size, inner.settings.zoom_on_hover,
         inner.settings.hide_active, inner.settings.show_overlay);
+}
+
+#[derive(Clone, Copy)]
+struct CaptureAvailability {
+    pending: bool,
+    ready: bool,
+    has_free_buffer: bool,
+}
+
+fn capture_wake_deadline(
+    now: Instant,
+    next_req: Instant,
+    hidden: bool,
+    minimized: bool,
+    paused: bool,
+    capture: Option<CaptureAvailability>,
+) -> Option<Instant> {
+    if hidden || minimized || paused {
+        return None;
+    }
+    let c = capture?;
+    if c.pending || c.ready || !c.has_free_buffer {
+        return None;
+    }
+    Some(next_req.max(now))
 }
 
 fn main() -> Result<(), String> {
@@ -2321,18 +2410,13 @@ fn main() -> Result<(), String> {
         }
 
         // 2. Drain IPC snapshot -> spawn/remove thumbs.
-        let mut spawn_list: Vec<Value> = Vec::new();
-        {
-            let inner = state.inner.borrow_mut();
-            if let Some(rx) = &inner.ipc_rx {
-                while let Ok(entries) = rx.try_recv() {
-                    spawn_list = entries;
-                }
-            }
-        }
-        if !spawn_list.is_empty() {
-            last_windows = spawn_list.clone();
-            apply_windows_snapshot(&state, &qh, &spawn_list);
+        let snapshot = {
+            let inner = state.inner.borrow();
+            inner.ipc_rx.as_ref().and_then(latest_window_snapshot)
+        };
+        if let Some(snapshot) = snapshot {
+            last_windows = snapshot;
+            apply_windows_snapshot(&state, &qh, &last_windows);
         } else if last_resnap.elapsed() > Duration::from_secs(2) {
             last_resnap = Instant::now();
             // Refresh output layout + retry spawns for late handles.
@@ -2366,6 +2450,7 @@ fn main() -> Result<(), String> {
             let mut inner = state.inner.borrow_mut();
             let shm = inner.shm.clone();
             let dmabuf = inner.dmabuf.clone();
+            let mut cancelled_frames = Vec::new();
 
             for (i, t) in inner.thumbs.iter_mut().enumerate() {
                 // Configure acks happen inline in the layer dispatch.
@@ -2373,15 +2458,32 @@ fn main() -> Result<(), String> {
                 // arrive: 3 buffers let the display side hold one while
                 // the compositor writes another.
                 if let (Some(cap), Some(shm)) = (&mut t.capture, &shm) {
-                    if cap.bufs.is_empty() && cap.c_done {
-                        if let Some((bw, bh)) = cap.c_buf_size {
+                    if cap.pending && !cap.pending_wait_logged
+                        && cap.req_at.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(5))
+                    {
+                        debug_log(format_args!("[cap] thumb {i} waiting for frame; compositor may wait for content changes"));
+                        cap.pending_wait_logged = true;
+                    }
+                    if cap.needs_reallocation && cap.constraints.done && !cap.stopped {
+                        eprintln!("[cap] reallocating buffers for thumb {i}");
+                        if let Some(fid) = clear_capture_buffers(cap) {
+                            cancelled_frames.push(fid);
+                        }
+                        cap.needs_reallocation = false;
+                        t.last_frame = None;
+                        t.last_presented_buf = None;
+                        t.content_needs_refresh = true;
+                        t.content_restore_pending = false;
+                    }
+                    if cap.bufs.is_empty() && cap.constraints.done && !cap.stopped {
+                        if let Some((bw, bh)) = cap.constraints.buf_size {
                             // Prefer dma-buf: the compositor's copy stays
                             // GPU->GPU and the surface displays it directly,
                             // eliminating the wl_shm readback + re-upload.
                             // Falls back to wl_shm when dmabuf globals or
                             // GBM allocation are unavailable.
                             let mut dma_made = false;
-                            if let (Some(dev), Some(dm)) = (cap.c_dmabuf_device, &dmabuf) {
+                            if let (Some(dev), Some(dm)) = (cap.constraints.dmabuf_device, &dmabuf) {
                                 // The GBM device must outlive its BOs:
                                 // gbm_bo_destroy dereferences the device,
                                 // so it lives on the Capture (dropped
@@ -2395,7 +2497,7 @@ fn main() -> Result<(), String> {
                                         gbm::DRM_FORMAT_ARGB8888,
                                     ] {
                                         if let Some((fmt, mods)) = cap
-                                            .c_dmabuf_formats
+                                            .constraints.dmabuf_formats
                                             .iter()
                                             .find(|(f, _)| *f == want)
                                         {
@@ -2429,7 +2531,7 @@ fn main() -> Result<(), String> {
                             }
                             if !dma_made {
                                 let cap_fmt = if cap
-                                    .c_formats
+                                    .constraints.formats
                                     .iter()
                                     .any(|f| matches!(f, wayland_client::WEnum::Value(wl_shm::Format::Xrgb8888)))
                                 {
@@ -2482,9 +2584,13 @@ fn main() -> Result<(), String> {
                 if let Some(shm_ref) = shm.as_ref() {
                     t.update_chrome(shm_ref, &qh);
                 }
+                t.restore_content();
                 if t.capture.as_ref().map(|c| c.ready).unwrap_or(false) {
                     presents.push(i);
                 }
+            }
+            for fid in cancelled_frames {
+                inner.frame_to_thumb.remove(&fid);
             }
         }
 
@@ -2505,7 +2611,9 @@ fn main() -> Result<(), String> {
                     continue;
                 }
                 let requested = if let Some(cap) = t.capture.as_mut() {
-                    if !cap.bufs.is_empty() && !cap.pending && !cap.ready {
+                    if !cap.bufs.is_empty() && !cap.pending && !cap.ready
+                        && cap.constraints.done && !cap.needs_reallocation && !cap.stopped
+                    {
                         cap.request_frame(&qh).map(|f| f.id())
                     } else {
                         None
@@ -2659,8 +2767,8 @@ fn main() -> Result<(), String> {
         }
 
         // 4. Sleep until the next deadline or wayland/IPC activity.
-        //    Deadlines: frame requests (next_req), hover-zoom leave
-        //    timers, the 500ms config check, the 2s resnap fallback.
+        //    Deadlines: frame requests (next_req), the 500ms config check,
+        //    and the 2s resnap fallback.
         //    Capped at 200ms so tray commands (plain mpsc, not
         //    pollable) stay responsive; busy thumbs keep the old ~4ms
         //    cadence via the due-now -> 4ms floor.
@@ -2669,29 +2777,29 @@ fn main() -> Result<(), String> {
         {
             let inner = state.inner.borrow();
             for t in &inner.thumbs {
-                if t.hidden || t.minimized {
-                    continue;
-                }
                 // Only thumbs that could actually fire a request
-                // contribute a deadline; in-flight frames wake the poll
-                // via wayland events instead.
-                let requestable = t
-                    .capture
-                    .as_ref()
-                    .map(|c| !c.pending && !c.ready && !c.bufs.is_empty())
-                    .unwrap_or(false);
-                if requestable {
-                    wake = wake.min(t.next_req.max(now));
-                }
-                if let Some(h) = t.hover_leave_at {
-                    wake = wake.min(h.max(now));
+                // contribute a deadline; frames and buffer releases wake
+                // the poll via wayland events instead.
+                let availability = t.capture.as_ref().map(|c| CaptureAvailability {
+                    pending: c.pending || !c.constraints.done || c.needs_reallocation || c.stopped,
+                    ready: c.ready,
+                    has_free_buffer: c.bufs.iter().any(|b| b.state == capture::BufState::Free),
+                });
+                if let Some(deadline) = capture_wake_deadline(
+                    now,
+                    t.next_req,
+                    t.hidden,
+                    t.minimized,
+                    inner.settings.paused_clients.contains(&t.title),
+                    availability,
+                ) {
+                    wake = wake.min(deadline);
                 }
             }
         }
         wake = wake.min(last_cfg_check + Duration::from_millis(500));
         wake = wake.min(last_resnap + Duration::from_secs(2));
-        // Deadline already past (due work, or a thumb waiting on a
-        // buffer release): keep the old ~4ms cadence. Otherwise sleep
+        // Deadline already past (due work): keep the old ~4ms cadence. Otherwise sleep
         // exactly until the next deadline, capped at 200ms.
         let d = wake.saturating_duration_since(now);
         let timeout = if d.is_zero() {
@@ -2736,6 +2844,54 @@ fn main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_snapshot_preserves_empty_updates() {
+        let (tx, rx) = mpsc::channel();
+        assert!(latest_window_snapshot(&rx).is_none());
+        tx.send(vec![serde_json::json!({"id": "window"})]).unwrap();
+        tx.send(vec![]).unwrap();
+        assert_eq!(latest_window_snapshot(&rx), Some(vec![]));
+        assert_eq!(gone_indices(&["window".to_string()], &live_window_ids(&[])), vec![0]);
+    }
+
+    #[test]
+    fn capture_wake_skips_hidden_minimized_and_paused_thumbnails() {
+        let now = Instant::now();
+        let due = now - Duration::from_secs(1);
+        let available = Some(CaptureAvailability {
+            pending: false,
+            ready: false,
+            has_free_buffer: true,
+        });
+        assert_eq!(capture_wake_deadline(now, due, true, false, false, available), None);
+        assert_eq!(capture_wake_deadline(now, due, false, true, false, available), None);
+        assert_eq!(capture_wake_deadline(now, due, false, false, true, available), None);
+        assert_eq!(capture_wake_deadline(now, due, false, false, false, available), Some(now));
+    }
+
+    #[test]
+    fn capture_wake_waits_for_frames_and_buffer_release() {
+        let now = Instant::now();
+        let due = now - Duration::from_secs(1);
+        let mut available = CaptureAvailability {
+            pending: false,
+            ready: false,
+            has_free_buffer: false,
+        };
+        assert_eq!(capture_wake_deadline(now, due, false, false, false, None), None);
+        assert_eq!(capture_wake_deadline(now, due, false, false, false, Some(available)), None);
+        available.has_free_buffer = true;
+        available.pending = true;
+        assert_eq!(capture_wake_deadline(now, due, false, false, false, Some(available)), None);
+        available.pending = false;
+        available.ready = true;
+        assert_eq!(capture_wake_deadline(now, due, false, false, false, Some(available)), None);
+        available.ready = false;
+        assert_eq!(capture_wake_deadline(now, due, false, false, false, Some(available)), Some(now));
+        let future = now + Duration::from_millis(100);
+        assert_eq!(capture_wake_deadline(now, future, false, false, false, Some(available)), Some(future));
+    }
 
     #[test]
     fn settings_defaults_on_garbage() {
@@ -2937,6 +3093,28 @@ mod tests {
         assert_eq!(s.hotkey_keys["EVE - A"], 2);
         assert_eq!(s.hotkey_keys["EVE - B"], 7);
         assert_eq!(s.hotkey_keys.len(), 2); // out-of-range/non-int dropped
+    }
+
+    #[test]
+    fn hk_key_groups_accounts() {
+        let mut s = Settings::default();
+        assert_eq!(hk_key(&s, "EVE - A"), "EVE - A");
+        s.hotkey_groups.insert("EVE - A".into(), "1".into());
+        s.hotkey_groups.insert("EVE - B".into(), "1".into());
+        s.hotkey_groups.insert("EVE - C".into(), "2".into());
+        assert_eq!(hk_key(&s, "EVE - A"), "group:1");
+        assert_eq!(hk_key(&s, "EVE - B"), "group:1"); // same account, same key
+        assert_eq!(hk_key(&s, "EVE - C"), "group:2");
+        assert_eq!(hk_key(&s, "EVE - D"), "EVE - D"); // ungrouped stays solo
+    }
+
+    #[test]
+    fn hotkey_groups_parse_from_config() {
+        let s = settings_from_str(
+            r#"{"hotkey_groups": {"EVE - A": "1", "EVE - B": "", "bad": 3}}"#,
+        );
+        assert_eq!(s.hotkey_groups["EVE - A"], "1");
+        assert_eq!(s.hotkey_groups.len(), 1); // empty/non-string dropped
     }
 
     #[test]

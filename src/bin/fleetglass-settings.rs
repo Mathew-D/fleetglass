@@ -171,7 +171,7 @@ fn main() {
         let win = gtk4::ApplicationWindow::builder()
             .application(app)
             .title("Fleetglass Settings")
-            .default_width(800)
+            .default_width(840)
             .default_height(600)
             .modal(false)
             .build();
@@ -188,7 +188,7 @@ fn main() {
         let left = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         left.set_hexpand(true);
         let right = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        right.set_size_request(320, -1);
+        right.set_size_request(340, -1);
         cols.append(&left);
         cols.append(&right);
         outer.append(&cols);
@@ -338,6 +338,11 @@ fn main() {
             .and_then(|v| v.as_object())
             .cloned()
             .unwrap_or_default();
+        let hotkey_groups = cfg
+            .get("hotkey_groups")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
         let paused_set: std::collections::HashSet<String> = cfg
             .get("paused_clients")
             .and_then(|v| v.as_array())
@@ -351,6 +356,7 @@ fn main() {
             .keys()
             .map(String::as_str)
             .chain(paused_set.iter().map(String::as_str))
+            .chain(hotkey_groups.keys().map(String::as_str))
             .filter(|t| !live_titles.iter().any(|l| l == t))
             .map(String::from)
             .collect();
@@ -358,13 +364,14 @@ fn main() {
         stale.dedup();
         let all_clients: Vec<String> = live_titles.iter().cloned().chain(stale).collect();
 
-        let client_rows =
-            Rc::new(RefCell::new(Vec::<(String, gtk4::CheckButton, gtk4::ComboBoxText)>::new()));
+        let client_rows = Rc::new(RefCell::new(
+            Vec::<(String, gtk4::CheckButton, gtk4::ComboBoxText, gtk4::ComboBoxText)>::new(),
+        ));
         if !all_clients.is_empty() {
             let cli = frame("Clients");
             let cli_v = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
             let hint = gtk4::Label::new(Some(
-                "Pause freezes the thumbnail; keys set the hotkey digit.",
+                "Pause freezes the thumbnail; acct groups share one hotkey digit; keys set solo digits.",
             ));
             hint.set_halign(gtk4::Align::Start);
             hint.set_margin_start(10);
@@ -384,27 +391,29 @@ fn main() {
                 lbl.set_halign(gtk4::Align::Start);
                 lbl.set_hexpand(true);
                 lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                lbl.set_width_chars(14);
+                lbl.set_width_chars(12);
                 let cb = gtk4::CheckButton::with_label("Pause");
                 cb.set_active(paused_set.contains(title));
+                // Account slot: clients in the same slot share one
+                // hotkey digit (same-account characters can never be
+                // online together, so the shared digit is unambiguous).
+                let acct = gtk4::ComboBoxText::new();
+                acct.append(Some("-"), "-");
+                for a in 1..=9u8 {
+                    acct.append(Some(&a.to_string()), &a.to_string());
+                }
+                let cur_acct = hotkey_groups
+                    .get(title)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
+                acct.set_active_id(Some(cur_acct));
+                // Duplicate digits are allowed on purpose for manual
+                // sharing; grouped clients ignore their own digit.
                 let combo = gtk4::ComboBoxText::new();
                 combo.append(Some("auto"), "Auto");
                 for d in 1..=9u8 {
                     combo.append(Some(&d.to_string()), &d.to_string());
                 }
-                let own_title = title.clone();
-                let rows = client_rows.clone();
-                combo.connect_active_id_notify(move |c| {
-                    let Some(id) = c.active_id() else { return };
-                    if id == "auto" {
-                        return;
-                    }
-                    for (t, _, o) in rows.borrow().iter() {
-                        if *t != own_title && o.active_id().as_deref() == Some(id.as_str()) {
-                            o.set_active_id(Some("auto"));
-                        }
-                    }
-                });
                 let digit = hotkey_keys
                     .get(title)
                     .and_then(|v| v.as_u64())
@@ -414,11 +423,22 @@ fn main() {
                 } else {
                     combo.set_active_id(Some("auto"));
                 }
-                client_rows
-                    .borrow_mut()
-                    .push((title.clone(), cb.clone(), combo.clone()));
+                {
+                    let key_c = combo.clone();
+                    acct.connect_active_id_notify(move |c| {
+                        key_c.set_sensitive(c.active_id().as_deref() == Some("-"));
+                    });
+                }
+                combo.set_sensitive(cur_acct == "-");
+                client_rows.borrow_mut().push((
+                    title.clone(),
+                    cb.clone(),
+                    combo.clone(),
+                    acct.clone(),
+                ));
                 r.append(&lbl);
                 r.append(&cb);
+                r.append(&acct);
                 r.append(&combo);
                 list.append(&r);
             }
@@ -535,10 +555,16 @@ fn main() {
                 // listed clients; an empty roster must not wipe them.
                 if !client_rows_c.borrow().is_empty() {
                     let mut hk_map = serde_json::Map::new();
+                    let mut hk_groups = serde_json::Map::new();
                     let mut paused: Vec<String> = Vec::new();
-                    for (title, cb, combo) in client_rows_c.borrow().iter() {
+                    for (title, cb, combo, acct) in client_rows_c.borrow().iter() {
                         if cb.is_active() {
                             paused.push(title.clone());
+                        }
+                        let acct_id = acct.active_id().unwrap_or_else(|| "-".into());
+                        if acct_id != "-" {
+                            hk_groups.insert(title.clone(), json!(acct_id.to_string()));
+                            continue; // grouped clients use the group's digit
                         }
                         if let Some(id) = combo.active_id() {
                             if id != "auto" {
@@ -550,6 +576,7 @@ fn main() {
                     }
                     paused.sort();
                     set(m, "hotkey_keys", Value::Object(hk_map));
+                    set(m, "hotkey_groups", Value::Object(hk_groups));
                     set(m, "paused_clients", json!(paused));
                 }
                 set(m, "grid_size", json!(grid.value() as i64));

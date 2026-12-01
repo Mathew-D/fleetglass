@@ -2,7 +2,7 @@
 //! drag/snapping and hover-zoom state. Wayland object creation lives in
 //! main.rs; this module owns pixel compositing and input math.
 
-use crate::capture::{union_damage, Capture, DamageRect, ShmBuf};
+use crate::capture::{accumulate_damage, union_damage, Capture, DamageRect, ShmBuf};
 use crate::protocols::wp_viewport::WpViewport;
 use crate::protocols::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use std::sync::OnceLock;
@@ -252,7 +252,6 @@ pub struct Thumb {
     pub minimized: bool,
     pub active: bool,
     pub hover: bool,
-    pub hover_leave_at: Option<Instant>,
     /// Chrome surface: border + label + all pointer input. Commits only
     /// when its (rarely changing) pixels change.
     pub surface: wl_surface::WlSurface,
@@ -326,6 +325,12 @@ pub struct Thumb {
     pub jitter_state: u64,
     /// Pixels of the last presented frame, for change detection.
     pub last_frame: Option<Vec<u8>>,
+    /// Index of the last capture buffer attached to the content surface.
+    pub last_presented_buf: Option<usize>,
+    /// The content surface needs a full redraw after hiding or reallocation.
+    pub content_needs_refresh: bool,
+    /// Restore the previous buffer after showing, even if capture is paused.
+    pub content_restore_pending: bool,
 
 }
 
@@ -373,7 +378,7 @@ impl Thumb {
                     b.accum.clear();
                     b.used = true;
                 } else {
-                    b.accum.extend_from_slice(&damage);
+                    accumulate_damage(&mut b.accum, &damage, b.used);
                 }
             }
         }
@@ -420,19 +425,24 @@ impl Thumb {
                 }
             }
         }
-        if changed && std::env::var("PS_NO_PRESENT").is_err() {
+        if should_present_content(self.hidden, self.content_needs_refresh, changed)
+            && std::env::var("PS_NO_PRESENT").is_err()
+        {
             self.content_surface
                 .attach(Some(buf.storage.buffer()), 0, 0);
             // Damage only the region the compositor says changed; fall
             // back to full-buffer damage when it doesn't track damage
             // or pixel diffing found changes it didn't report.
             let (bw, bh) = (cap.buf_w as i32, cap.buf_h as i32);
-            match present_damage(&damage, bw, bh) {
+            match if self.content_needs_refresh { None } else { present_damage(&damage, bw, bh) } {
                 Some((x, y, w, h)) => self.content_surface.damage_buffer(x, y, w, h),
                 None => self.content_surface.damage_buffer(0, 0, bw, bh),
             }
             self.content_surface.commit();
             cap.bufs[ready].state = crate::capture::BufState::Attached;
+            self.last_presented_buf = Some(ready);
+            self.content_needs_refresh = false;
+            self.content_restore_pending = false;
         } else {
             // Unchanged (or debug-suppressed): the buffer goes straight
             // back to the capture pool without touching the screen.
@@ -611,6 +621,8 @@ impl Thumb {
         }
         self.hidden = hidden;
         if hidden {
+            self.content_needs_refresh = true;
+            self.content_restore_pending = true;
             if self.input_region.is_none() {
                 self.input_region = Some(compositor.create_region(qh, ()));
             }
@@ -632,17 +644,31 @@ impl Thumb {
                 }
             }
         } else {
-            if let Some(c) = &mut self.capture {
-                c.pending = false;
-                c.ready = false;
-                c.ready_buf = usize::MAX;
-            }
             self.surface.set_input_region(None);
             self.surface.commit();
-            // Content needs no restore: the next completed frame attaches
-            // a fresh buffer (hidden thumbs skip capture requests, so one
-            // arrives within a refresh interval).
         }
+    }
+
+    pub fn restore_content(&mut self) {
+        if self.hidden || !self.content_restore_pending || std::env::var("PS_NO_PRESENT").is_ok() {
+            return;
+        }
+        let (Some(cap), Some(idx)) = (&mut self.capture, self.last_presented_buf) else {
+            return;
+        };
+        if cap.ready {
+            return;
+        }
+        let Some(buf) = cap.bufs.get_mut(idx) else { return };
+        if buf.state != crate::capture::BufState::Free {
+            return;
+        }
+        self.content_surface.attach(Some(buf.storage.buffer()), 0, 0);
+        self.content_surface.damage_buffer(0, 0, cap.buf_w as i32, cap.buf_h as i32);
+        self.content_surface.commit();
+        buf.state = crate::capture::BufState::Attached;
+        self.content_restore_pending = false;
+        crate::debug_log(format_args!("[content] restored previous buffer"));
     }
 
     pub fn commit_pos(&self) {
@@ -717,6 +743,10 @@ impl Thumb {
     }
 }
 
+fn should_present_content(hidden: bool, needs_refresh: bool, changed: bool) -> bool {
+    !hidden && (needs_refresh || changed)
+}
+
 /// Color-channel pixel equality (XRGB alpha is undefined). Lengths must
 /// match; callers guarantee that.
 fn pixels_equal(a: &[u8], b: &[u8]) -> bool {
@@ -785,6 +815,15 @@ pub fn make_display_buf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_content_stays_hidden_and_show_forces_redraw() {
+        assert!(!should_present_content(true, true, true));
+        assert!(!should_present_content(true, true, false));
+        assert!(should_present_content(false, true, false));
+        assert!(!should_present_content(false, false, false));
+        assert!(should_present_content(false, false, true));
+    }
 
     #[test]
     fn snap_grid_rounds_position() {
