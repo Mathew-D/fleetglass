@@ -35,8 +35,8 @@ matches the invoking shell).
   remove, focus state, drag input, settings load/reload watcher,
   hotkey dispatch, tray command drain, unit tests.
 - `capture.rs`: capture sessions, 3 rotating buffers per thumb (dmabuf
-  preferred, wl_shm fallback via `BufStorage`), `capture-scale` IPC,
-  buffer state machine.
+  preferred, wl_shm fallback via `BufStorage`), Umbriel capture-scale
+  protocol and buffer state machine.
 - `gbm.rs`: libgbm FFI; allocates dmabuf BOs on the DRM node Umbriel
   reports and wraps them as `wl_buffer` via buffer-params.
 - `thumb.rs`: two layer surfaces per thumb (content image + chrome
@@ -88,8 +88,10 @@ matches the invoking shell).
 - Capture cost is real: each requested frame renders the window's scene
   at `capture-scale` resolution. Hidden and minimized thumbs are
   skipped in the request loop; keep `refresh_fps` low (1-5) on busy
-  systems. Umbriel's `capture-scale` IPC sets the per-window render
-  scale (we send thumb_w/window_w, clamped 0.05-0.5).
+  systems. Umbriel's `umbriel_capture_scale_v1` protocol sets the
+  per-window render scale before the capture source is requested (we
+  send thumb_w/window_w, clamped 0.05-0.5). Keep its controller until
+  the toplevel closes, including across thumbnail output respawns.
 - Umbriel stores approved hotkey triggers; changing `hotkey_mods`
   rewrites `[global_shortcuts.fleetglass]` overrides in
   `~/.config/umbriel/config.toml` (checked before stored triggers).

@@ -70,13 +70,6 @@ pub fn window_minimize(id: &str) {
     let _ = action("window-minimize", &[("window", json!(id))]);
 }
 
-pub fn capture_scale(id: &str, scale: f32) {
-    let _ = roundtrip(&json!({
-        "cmd": "capture-scale",
-        "args": [id, format!("{scale:.3}")],
-    }));
-}
-
 fn window_event_entries(msg: &Value) -> Option<Vec<Value>> {
     let data = msg.get("data")?;
     data.as_array()

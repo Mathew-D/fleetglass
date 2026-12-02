@@ -10,8 +10,10 @@ Based on PodSight (the original Python/GTK app). Window discovery over
 Umbriel IPC, zero-copy frames via
 `ext-image-copy-capture` attached directly to layer-shell surfaces
 (`wp_viewporter` handles letterboxing), `wlr-layer-shell` overlays,
-`umbriel_global_shortcuts_manager_v1` hotkeys, and a GTK4 settings
-helper. Config lives at `~/.config/fleetglass/config.json`.
+`umbriel_global_shortcuts_manager_v1` hotkeys, Umbriel's
+`umbriel_capture_scale_v1` protocol for per-window capture resolution,
+and a GTK4 settings helper. Config lives at
+`~/.config/fleetglass/config.json`.
 
 ## Build, install, run
 
@@ -41,7 +43,8 @@ same protocols) with EVE clients running as native Wayland windows.
 - `src/ipc.rs` - Umbriel IPC client (lib, shared with settings UI)
 - `src/tray.rs` - StatusNotifier tray icon (ksni)
 - `src/bin/fleetglass-settings.rs` - GTK4 settings dialog
-- `protocols/` - vendored Wayland protocol XMLs
+- `protocols/` - vendored Wayland protocol XMLs, including Umbriel's
+  capture-scale protocol
 - `assets/` - icon artwork (`fleetglass.svg`, `fleetglass.png`)
 - `install.sh` - user install: binaries to `~/.local/bin`, icon theme
   entries, `.desktop` launcher with a Settings action; `--autostart`

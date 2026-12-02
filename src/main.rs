@@ -31,6 +31,8 @@ use protocols::umbriel_global_shortcuts_manager_v1::UmbrielGlobalShortcutsManage
 use protocols::umbriel_global_shortcuts_session_v1::{
     Event as ScEvent, UmbrielGlobalShortcutsSessionV1,
 };
+use protocols::umbriel_capture_scale_manager_v1::UmbrielCaptureScaleManagerV1;
+use protocols::umbriel_capture_scale_v1::{Event as CaptureScaleEvent, UmbrielCaptureScaleV1};
 use protocols::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use protocols::wp_viewporter::WpViewporter;
 use protocols::zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1};
@@ -349,6 +351,8 @@ struct HandleInfo {
     identifier: Option<String>,
     title: Option<String>,
     proxy: ExtForeignToplevelHandleV1,
+    scale_control: Option<UmbrielCaptureScaleV1>,
+    capture_requested: bool,
 }
 
 #[derive(Clone, Default)]
@@ -422,6 +426,7 @@ struct Inner {
     /// Umbriel global-shortcuts manager + our session (hotkeys).
     sc_mgr: Option<UmbrielGlobalShortcutsManagerV1>,
     sc_session: Option<UmbrielGlobalShortcutsSessionV1>,
+    capture_scale_mgr: Option<UmbrielCaptureScaleManagerV1>,
     /// Monotonic request id for session ops (restore/bind/list).
     sc_req: u32,
     /// Shortcut ids fired since the last tick, processed in order.
@@ -480,6 +485,7 @@ impl Default for Inner {
             dmabuf: None,
             sc_mgr: None,
             sc_session: None,
+            capture_scale_mgr: None,
             sc_req: 0,
             hotkey_actions: Vec::new(),
             last_hotkey_fire: None,
@@ -571,6 +577,12 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
                     );
                     _state.inner.borrow_mut().sc_mgr = Some(o);
                 }
+                "umbriel_capture_scale_manager_v1" => {
+                    let o = registry.bind::<UmbrielCaptureScaleManagerV1, _, _>(
+                        name, version.min(1), qh, (),
+                    );
+                    _state.inner.borrow_mut().capture_scale_mgr = Some(o);
+                }
                 _ => {}
             }
         }
@@ -646,6 +658,10 @@ noop_dispatch!(
     protocols::umbriel_global_shortcuts_manager_v1::Event
 );
 noop_dispatch!(
+    UmbrielCaptureScaleManagerV1,
+    protocols::umbriel_capture_scale_manager_v1::Event
+);
+noop_dispatch!(
     ZwpLinuxDmabufV1,
     protocols::zwp_linux_dmabuf_v1::Event
 );
@@ -696,6 +712,35 @@ impl Dispatch<UmbrielGlobalShortcutsSessionV1, ()> for ClientState {
                 inner.sc_session = None;
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<UmbrielCaptureScaleV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        control: &UmbrielCaptureScaleV1,
+        event: CaptureScaleEvent,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<ClientState>,
+    ) {
+        if matches!(event, CaptureScaleEvent::Closed) {
+            eprintln!("[capture] Umbriel capture-scale controller closed");
+            let mut inner = state.inner.borrow_mut();
+            for h in inner.handles.values_mut() {
+                if h.scale_control.as_ref() == Some(control) {
+                    h.scale_control = None;
+                }
+            }
+            for thumb in &mut inner.thumbs {
+                if let Some(cap) = &mut thumb.capture {
+                    if cap.deps.scale_control.as_ref() == Some(control) {
+                        cap.deps.scale_control = None;
+                    }
+                }
+            }
+            control.destroy();
         }
     }
 }
@@ -794,6 +839,8 @@ impl Dispatch<ExtForeignToplevelListV1, ()> for ClientState {
                     identifier: None,
                     title: None,
                     proxy: toplevel,
+                    scale_control: None,
+                    capture_requested: false,
                 },
             );
         }
@@ -831,7 +878,18 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for ClientState {
                 }
             }
             HandleEvent::Closed {} => {
-                inner.handles.remove(&handle.id());
+                if let Some(h) = inner.handles.remove(&handle.id()) {
+                    if let Some(control) = h.scale_control {
+                        for thumb in &mut inner.thumbs {
+                            if let Some(cap) = &mut thumb.capture {
+                                if cap.deps.scale_control.as_ref() == Some(&control) {
+                                    cap.deps.scale_control = None;
+                                }
+                            }
+                        }
+                        control.destroy();
+                    }
+                }
             }
             _ => {}
         }
@@ -1344,6 +1402,26 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
     surface.commit();
     content_surface.commit();
 
+    // The controller must survive source/session teardown until the toplevel closes.
+    let win_w = entry.get("w").and_then(|v| v.as_i64()).unwrap_or(0) as f64;
+    let factor = capture::capture_scale_factor(w as f64, win_w);
+    let scale_mgr = inner.capture_scale_mgr.clone();
+    let handle_info = inner.handles.get_mut(&handle.id()).expect("handle was just resolved");
+    let scale_control = if let Some(control) = &handle_info.scale_control {
+        control.set_scale(factor);
+        Some(control.clone())
+    } else if !handle_info.capture_requested {
+        let control = scale_mgr.map(|mgr| mgr.get_toplevel_scale(&handle, factor, qh, ()));
+        if control.is_none() {
+            eprintln!("[capture] Umbriel capture-scale protocol unavailable; using output resolution");
+        }
+        handle_info.scale_control = control.clone();
+        control
+    } else {
+        None
+    };
+    handle_info.capture_requested = true;
+
     // Capture session for this window.
     let source = src_mgr.create_source(&handle, qh, ());
     let session = cap_mgr.create_session(
@@ -1352,18 +1430,16 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
         qh,
         (),
     );
-    let win_w = entry.get("w").and_then(|v| v.as_i64()).unwrap_or(0) as f64;
     let cap = Capture::new(
         capture::CaptureDeps {
             src_mgr: src_mgr.clone(),
             cap_mgr: cap_mgr.clone(),
             handle: handle.clone(),
-            window_id: wid.clone(),
+            scale_control,
             window_w: win_w,
         },
         source.clone(),
         session.clone(),
-        w as f64,
     );
 
     inner.session_to_thumb.insert(session.id(), idx);
@@ -1485,9 +1561,8 @@ fn respawn_capture(inner: &mut Inner, idx: usize, target_w: f64, qh: &QueueHandl
     else {
         return;
     };
-    if deps.window_w > 0.0 {
-        let scale = (target_w / deps.window_w).clamp(0.05, 0.5);
-        ipc_mod::capture_scale(&deps.window_id, scale as f32);
+    if let Some(scale_control) = &deps.scale_control {
+        scale_control.set_scale(capture::capture_scale_factor(target_w, deps.window_w));
     }
     let Some(t) = inner.thumbs.get_mut(idx) else { return };
     t.img_dirty = true;
@@ -1938,6 +2013,11 @@ fn bind_initial_globals(
             }
             "umbriel_global_shortcuts_manager_v1" if inner.sc_mgr.is_none() => {
                 inner.sc_mgr = Some(registry.bind::<UmbrielGlobalShortcutsManagerV1, _, _>(
+                    g.name, g.version.min(1), qh, (),
+                ));
+            }
+            "umbriel_capture_scale_manager_v1" if inner.capture_scale_mgr.is_none() => {
+                inner.capture_scale_mgr = Some(registry.bind::<UmbrielCaptureScaleManagerV1, _, _>(
                     g.name, g.version.min(1), qh, (),
                 ));
             }

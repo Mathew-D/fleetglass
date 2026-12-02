@@ -10,6 +10,7 @@ use crate::protocols::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
 use crate::protocols::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1;
 use crate::protocols::ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1;
 use crate::protocols::ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1;
+use crate::protocols::umbriel_capture_scale_v1::UmbrielCaptureScaleV1;
 use std::time::Instant;
 use std::os::fd::BorrowedFd;
 use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool};
@@ -114,8 +115,16 @@ pub struct CaptureDeps {
     pub src_mgr: ExtForeignToplevelImageCaptureSourceManagerV1,
     pub cap_mgr: ExtImageCopyCaptureManagerV1,
     pub handle: ExtForeignToplevelHandleV1,
-    pub window_id: String,
+    pub scale_control: Option<UmbrielCaptureScaleV1>,
     pub window_w: f64,
+}
+
+pub fn capture_scale_factor(target_w: f64, window_w: f64) -> f64 {
+    if window_w > 0.0 {
+        (target_w / window_w).clamp(0.05, 0.5)
+    } else {
+        0.0
+    }
 }
 
 /// Backing store for a capture buffer: CPU shm (readable pixels, GPU
@@ -336,15 +345,7 @@ impl Capture {
         deps: CaptureDeps,
         source: ExtImageCaptureSourceV1,
         session: ExtImageCopyCaptureSessionV1,
-        target_w: f64,
     ) -> Self {
-        // Ask Umbriel to render this window's capture source at ~1x the
-        // thumbnail size — anything larger is wasted bandwidth since we
-        // downscale in software anyway; older builds ignore the command.
-        if deps.window_w > 0.0 {
-            let scale = (target_w / deps.window_w).clamp(0.05, 0.5);
-            fleetglass::ipc::capture_scale(&deps.window_id, scale as f32);
-        }
         Self {
             deps,
             source,
@@ -455,6 +456,18 @@ mod tests {
 
     fn r(x: i32, y: i32, w: i32, h: i32) -> DamageRect {
         DamageRect { x, y, w, h }
+    }
+
+    #[test]
+    fn capture_scale_factor_stays_within_protocol_range() {
+        assert_eq!(capture_scale_factor(320.0, 1280.0), 0.25);
+        assert_eq!(capture_scale_factor(640.0, 1280.0), 0.5);
+        assert_eq!(capture_scale_factor(16.0, 1280.0), 0.05);
+    }
+
+    #[test]
+    fn capture_scale_factor_uses_output_scale_for_unknown_window_width() {
+        assert_eq!(capture_scale_factor(320.0, 0.0), 0.0);
     }
 
     #[test]
