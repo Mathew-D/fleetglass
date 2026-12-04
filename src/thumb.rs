@@ -67,6 +67,15 @@ fn stroke_rect(buf: &mut [u8], stride: usize, w: i32, h: i32, t: i32, color: [u8
     fill_rect(buf, stride, w, h, w - t, 0, t, h, color);
 }
 
+fn clear_chrome(buf: &mut [u8], hidden: bool, paused: bool) {
+    buf.fill(0);
+    if paused && !hidden {
+        for p in buf.chunks_exact_mut(4) {
+            p[3] = 120;
+        }
+    }
+}
+
 /// Pre-rendered name label: a translucent dark pill with the character name,
 /// matching the Python overlay's CSS label. Rendered once per title/scale and
 /// alpha-blended onto each frame instead of re-rasterizing glyphs at 10fps.
@@ -476,14 +485,7 @@ impl Thumb {
             }
         }
         let Some(display) = &mut self.display else { return };
-        display.pixels_mut().fill(0);
-        if self.paused {
-            // Translucent black over the whole surface dims the frozen
-            // frame below; chrome elements drawn after stay bright.
-            for p in display.pixels_mut().chunks_exact_mut(4) {
-                p[3] = 120;
-            }
-        }
+        clear_chrome(display.pixels_mut(), self.hidden, self.paused);
         if !self.hidden {
             let stride = pw * 4;
             // Every thumbnail gets a subtle frame (matches the Python
@@ -815,6 +817,17 @@ pub fn make_display_buf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_paused_chrome_is_transparent() {
+        let mut pixels = [255; 8];
+        clear_chrome(&mut pixels, false, true);
+        assert_eq!(pixels, [0, 0, 0, 120, 0, 0, 0, 120]);
+        clear_chrome(&mut pixels, true, true);
+        assert_eq!(pixels, [0; 8]);
+        clear_chrome(&mut pixels, false, false);
+        assert_eq!(pixels, [0; 8]);
+    }
 
     #[test]
     fn hidden_content_stays_hidden_and_show_forces_redraw() {
