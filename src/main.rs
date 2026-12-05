@@ -402,6 +402,8 @@ struct Inner {
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_got: bool,
+    cursor_surface: Option<wl_surface::WlSurface>,
+    cursor_buf: Option<capture::ShmBuf>,
     layer_shell: Option<ZwlrLayerShellV1>,
     tl: Option<ExtForeignToplevelListV1>,
     src_mgr: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
@@ -468,6 +470,8 @@ impl Default for Inner {
             seat: None,
             pointer: None,
             pointer_got: false,
+            cursor_surface: None,
+            cursor_buf: None,
             layer_shell: None,
             tl: None,
             src_mgr: None,
@@ -699,12 +703,21 @@ impl Dispatch<UmbrielGlobalShortcutsSessionV1, ()> for ClientState {
             ScEvent::Bound { status, .. } => match status {
                 0 => {
                     let mods = inner.settings.hotkey_mods.to_lowercase().replace('+', "+");
-                    eprintln!("[hotkeys] bound: {mods}+arrows cycle, {mods}+1-9 direct")
+                    eprintln!("[hotkeys] bind succeeded: {mods}+arrows cycle, {mods}+1-9 direct, {mods}+h show/hide");
+                    inner.sc_req += 1;
+                    session.list(inner.sc_req);
                 }
                 1 => eprintln!("[hotkeys] approval cancelled"),
                 _ => eprintln!("[hotkeys] bind failed (status={status})"),
             },
+            ScEvent::Shortcut { id, trigger_description, .. } => {
+                eprintln!("[hotkeys] active binding: {id} -> {trigger_description}");
+            }
+            ScEvent::Listed { status, .. } if status != 0 => {
+                eprintln!("[hotkeys] binding list failed (status={status})");
+            }
             ScEvent::Activated { id, .. } => {
+                debug_log(format_args!("[hotkey] activated {id}"));
                 inner.hotkey_actions.push(id);
             }
             ScEvent::Closed => {
@@ -1081,7 +1094,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for ClientState {
 fn handle_pointer_event(state: &mut ClientState, _pointer: &wl_pointer::WlPointer, event: wl_pointer::Event, qh: &QueueHandle<ClientState>) {
     let mut inner = state.inner.borrow_mut();
     match &event {
-        wl_pointer::Event::Enter { surface, surface_x, surface_y, .. } => {
+        wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
             inner.pointer_surface = Some(surface.id());
             inner.last_ptr = Some((*surface_x, *surface_y));
             let idx = inner.thumb_by_surface.get(&surface.id()).copied();
@@ -1094,6 +1107,7 @@ fn handle_pointer_event(state: &mut ClientState, _pointer: &wl_pointer::WlPointe
                     t.pointer_in = true;
                     t.hover = true;
                 }
+                set_thumbnail_cursor(&mut inner, _pointer, *serial, qh);
             }
         }
         wl_pointer::Event::Leave { .. } => {
@@ -1228,6 +1242,73 @@ fn handle_pointer_event(state: &mut ClientState, _pointer: &wl_pointer::WlPointe
             }
         }
         _ => {}
+    }
+}
+
+fn set_thumbnail_cursor(
+    inner: &mut Inner,
+    pointer: &wl_pointer::WlPointer,
+    serial: u32,
+    qh: &QueueHandle<ClientState>,
+) {
+    if inner.cursor_surface.is_none() {
+        let (Some(compositor), Some(shm)) = (inner.compositor.as_ref(), inner.shm.as_ref()) else {
+            eprintln!("[cursor] cannot create thumbnail cursor without compositor and shm");
+            return;
+        };
+        const WIDTH: u32 = 16;
+        const HEIGHT: u32 = 22;
+        let Some(mut buf) = capture::make_shm_buf(shm, WIDTH, HEIGHT, wl_shm::Format::Argb8888, qh)
+        else {
+            eprintln!("[cursor] failed to allocate thumbnail cursor buffer");
+            return;
+        };
+
+        let rows = [
+            "#...............",
+            "##..............",
+            "#W#.............",
+            "#WW#............",
+            "#WWW#...........",
+            "#WWWW#..........",
+            "#WWWWW#.........",
+            "#WWWWWW#........",
+            "#WWWWWWW#.......",
+            "#WWWWWWWW#......",
+            "#WWWWWWWWW#.....",
+            "#WWWWWWWWWW#....",
+            "#WWWWWWWWWWW#...",
+            "#WWWWWWWW#......",
+            "#WW#WWWWWW#.....",
+            "#W#..#WWWW#.....",
+            "##...#WWWW#.....",
+            "#.....#WWWW#....",
+            "......#WWWW#....",
+            ".......#WWWW#...",
+            ".......#####....",
+            "................",
+        ];
+        for (y, row) in rows.iter().enumerate() {
+            for (x, pixel) in row.bytes().enumerate() {
+                let color = match pixel {
+                    b'#' => [0, 0, 0, 255],
+                    b'W' => [255, 255, 255, 255],
+                    _ => [0, 0, 0, 0],
+                };
+                let offset = (y * WIDTH as usize + x) * 4;
+                buf.pixels_mut()[offset..offset + 4].copy_from_slice(&color);
+            }
+        }
+
+        let cursor_surface = compositor.create_surface(qh, ());
+        pointer.set_cursor(serial, Some(&cursor_surface), 0, 0);
+        cursor_surface.attach(Some(&buf.buffer), 0, 0);
+        cursor_surface.damage(0, 0, WIDTH as i32, HEIGHT as i32);
+        cursor_surface.commit();
+        inner.cursor_buf = Some(buf);
+        inner.cursor_surface = Some(cursor_surface);
+    } else if let Some(cursor_surface) = inner.cursor_surface.as_ref() {
+        pointer.set_cursor(serial, Some(cursor_surface), 0, 0);
     }
 }
 
@@ -2039,6 +2120,7 @@ fn bind_initial_globals(
 const HK_BINDINGS: &[(&str, &str, &str)] = &[
     ("cycle-next", "Cycle to next EVE client", "Right"),
     ("cycle-prev", "Cycle to previous EVE client", "Left"),
+    ("toggle-visibility", "Show or hide thumbnails", "h"),
     ("index-0", "Focus client 1", "1"),
     ("index-1", "Focus client 2", "2"),
     ("index-2", "Focus client 3", "3"),
@@ -2081,7 +2163,8 @@ fn hk_chord(mods: &str, key: &str) -> Option<String> {
 /// config live and rebinds affected sessions.
 fn write_umbriel_overrides(mods: &str) {
     let path = format!("{}/.config/umbriel/config.toml", env!("HOME"));
-    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    let original = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut text = original.clone();
     // Drop any existing fleetglass section (duplicate TOML tables are a
     // load error, so we must replace rather than append blindly).
     let mut out = String::with_capacity(text.len() + 512);
@@ -2097,7 +2180,8 @@ fn write_umbriel_overrides(mods: &str) {
             out.push('\n');
         }
     }
-    text = out;
+    text = out.trim_end().to_string();
+    text.push('\n');
     let mut section = String::from("\n[global_shortcuts.fleetglass]\n");
     let mut any = false;
     for (id, _desc, key) in HK_BINDINGS {
@@ -2111,6 +2195,11 @@ fn write_umbriel_overrides(mods: &str) {
         return;
     }
     text.push_str(&section);
+    // Umbriel cancels a pending approval prompt on any config reload, so
+    // never rewrite the file with identical content.
+    if text == original {
+        return;
+    }
     match std::fs::write(&path, &text) {
         Ok(()) => eprintln!("[hotkeys] wrote umbriel overrides for mods={mods}"),
         Err(e) => eprintln!("[hotkeys] could not write {}: {e}", path),
@@ -2248,7 +2337,7 @@ fn refresh_hotkey_labels(inner: &mut Inner) {
 /// Focus the client a shortcut id refers to. Digits resolve through the
 /// persistent title->digit map (stable across reordering); arrows cycle
 /// thumbnails in on-screen order relative to the active client.
-fn fire_hotkey(inner: &mut Inner, id: &str) {
+fn fire_hotkey(inner: &mut Inner, id: &str, qh: &QueueHandle<ClientState>) {
     // Auto-repeat guard: one switch per 250 ms.
     let now = Instant::now();
     if let Some(last) = inner.last_hotkey_fire {
@@ -2257,6 +2346,11 @@ fn fire_hotkey(inner: &mut Inner, id: &str) {
         }
     }
     inner.last_hotkey_fire = Some(now);
+
+    if id == "toggle-visibility" {
+        toggle_thumbnails_visibility(inner, qh, "hotkey");
+        return;
+    }
 
     let ids: Vec<String> = thumb_order(inner)
         .iter()
@@ -2303,6 +2397,18 @@ fn fire_hotkey(inner: &mut Inner, id: &str) {
     ipc_mod::window_focus(&target);
 }
 
+fn toggle_thumbnails_visibility(
+    inner: &mut Inner,
+    qh: &QueueHandle<ClientState>,
+    source: &str,
+) {
+    inner.thumbs_hidden = !inner.thumbs_hidden;
+    let hidden = inner.thumbs_hidden;
+    let active = inner.active_window.clone();
+    update_focus_state(inner, active, qh);
+    eprintln!("[{source}] thumbnails {}", if hidden { "hidden" } else { "shown" });
+}
+
 /// Flip thumb i's paused state (persisted per title) and repaint chrome.
 fn toggle_pause(inner: &mut Inner, i: usize) {
     let Some(t) = inner.thumbs.get(i) else { return };
@@ -2322,9 +2428,9 @@ fn toggle_pause(inner: &mut Inner, i: usize) {
 }
 
 /// Drain fired shortcut ids and dispatch them.
-fn drain_hotkeys(inner: &mut Inner) {
+fn drain_hotkeys(inner: &mut Inner, qh: &QueueHandle<ClientState>) {
     for id in std::mem::take(&mut inner.hotkey_actions) {
-        fire_hotkey(inner, &id);
+        fire_hotkey(inner, &id, qh);
     }
 }
 
@@ -2816,7 +2922,7 @@ fn main() -> Result<(), String> {
         //     on drags and client add/remove).
         {
             let mut inner = state.inner.borrow_mut();
-            drain_hotkeys(&mut inner);
+            drain_hotkeys(&mut inner, &qh);
             refresh_hotkey_labels(&mut inner);
         }
 
@@ -2830,19 +2936,7 @@ fn main() -> Result<(), String> {
                 }
             }
             if toggled {
-                inner.thumbs_hidden = !inner.thumbs_hidden;
-                let hidden = inner.thumbs_hidden;
-                if let (Some(shm), Some(comp)) = (&inner.shm, &inner.compositor) {
-                    let (shm, comp) = (shm.clone(), comp.clone());
-                    for t in inner.thumbs.iter_mut() {
-                        t.set_hidden(hidden, &shm, &comp, &qh);
-                    }
-                    // Re-apply focus state so the active-client hidden thumb
-                    // and borders come back correctly on show.
-                    let active = inner.active_window.clone();
-                    update_focus_state(&mut inner, active, &qh);
-                }
-                eprintln!("[tray] thumbnails {}", if hidden { "hidden" } else { "shown" });
+                toggle_thumbnails_visibility(&mut inner, &qh, "tray");
             }
         }
 
@@ -3065,6 +3159,7 @@ mod tests {
         assert_eq!(hk_chord("CTRL+ALT", "Right").as_deref(), Some("Ctrl+Alt+Right"));
         assert_eq!(hk_chord("CTRL", "1").as_deref(), Some("Ctrl+1"));
         assert_eq!(hk_chord("CTRL+SHIFT", "9").as_deref(), Some("Ctrl+Shift+9"));
+        assert_eq!(hk_chord("CTRL+ALT", "h").as_deref(), Some("Ctrl+Alt+h"));
         assert_eq!(hk_chord("ALT", "Left").as_deref(), Some("Alt+Left"));
     }
 

@@ -642,10 +642,26 @@ impl Thumb {
                 }
                 if let Some(hb) = &self.hide_buf {
                     self.content_surface.attach(Some(&hb.buffer), 0, 0);
+                    // Without damage the compositor keeps the old frame's
+                    // pixels on screen after the swap.
+                    self.content_surface.damage_buffer(0, 0, 16, 16);
+                    // Collapse the surface too: the geometry change forces
+                    // the compositor to repaint the area it covered.
+                    if let Some(vp) = &self.content_viewport {
+                        vp.set_destination(1, 1);
+                    }
+                    self.content_layer.set_size(1, 1);
                     self.content_surface.commit();
                 }
             }
         } else {
+            if self.content_mapped {
+                if let Some(vp) = &self.content_viewport {
+                    vp.set_destination(self.img_w, self.img_h);
+                }
+                self.content_layer.set_size(self.img_w as u32, self.img_h as u32);
+                self.content_surface.commit();
+            }
             self.surface.set_input_region(None);
             self.surface.commit();
         }

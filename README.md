@@ -71,7 +71,8 @@ seconds; a compositor may legitimately wait for the source to change.
 Global hotkeys go through Umbriel's shortcut manager: approved chords
 are stored in `~/.config/fleetglass/umbriel-shortcuts.json`, and the
 `[global_shortcuts.fleetglass]` overrides in Umbriel's `config.toml`
-track the chosen modifier set.
+track the chosen modifier set. The configured modifier combo plus h
+(Ctrl+Alt+H by default) toggles all thumbnails hidden or visible.
 
 ## License
 

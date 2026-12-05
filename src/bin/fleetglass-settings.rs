@@ -461,7 +461,7 @@ fn main() {
         // ---- Hotkeys ----
         let hk = frame("Global hotkeys");
         let hk_v = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        let hotkeys = check("Enable client-switching hotkeys", get_bool(&cfg, "hotkeys_enabled", true));
+        let hotkeys = check("Enable global hotkeys", get_bool(&cfg, "hotkeys_enabled", true));
         let hk_overlay = check("Show hotkey badges on thumbnails", get_bool(&cfg, "show_hotkey_overlay", true));
         hk_v.append(&check_row(&hotkeys));
         hk_v.append(&check_row(&hk_overlay));
