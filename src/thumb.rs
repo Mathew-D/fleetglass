@@ -21,13 +21,37 @@ pub const SNAP_DIST: f64 = 12.0;
 fn font() -> Option<&'static fontdue::Font> {
     static FONT: OnceLock<Option<fontdue::Font>> = OnceLock::new();
     FONT.get_or_init(|| {
-        for path in [
+        let mut paths: Vec<std::path::PathBuf> = [
             "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect();
+        for root in [
+            "/run/current-system/sw/share/fonts",
+            "/usr/local/share/fonts",
+            "/usr/share/fonts",
         ] {
-            if let Ok(data) = std::fs::read(path) {
+            for name in ["DejaVuSans-Bold.ttf", "DejaVuSans.ttf"] {
+                let dir = std::path::Path::new(root);
+                paths.push(dir.join("truetype").join(name));
+                paths.push(dir.join(name));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            for root in [".nix-profile/share/fonts", ".local/share/fonts"] {
+                for name in ["DejaVuSans-Bold.ttf", "DejaVuSans.ttf"] {
+                    let dir = std::path::Path::new(&home).join(root);
+                    paths.push(dir.join("truetype").join(name));
+                    paths.push(dir.join(name));
+                }
+            }
+        }
+        for path in paths {
+            if let Ok(data) = std::fs::read(&path) {
                 if let Ok(f) = fontdue::Font::from_bytes(data, fontdue::FontSettings::default()) {
                     return Some(f);
                 }
