@@ -53,6 +53,7 @@
               install -Dm644 $src/assets/fleetglass.png \
                 $out/share/icons/hicolor/64x64/apps/fleetglass.png
 
+              mkdir -p $out/share/applications
               cat > $out/share/applications/fleetglass.desktop <<EOF
               [Desktop Entry]
               Type=Application
