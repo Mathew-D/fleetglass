@@ -12,6 +12,8 @@ use std::sync::OnceLock;
 pub enum TrayCmd {
     /// Show or hide every thumbnail (session-only, not persisted).
     ToggleVisibility,
+    /// Persist current thumbnail positions to config.json.
+    SaveLayout,
 }
 
 static ICON_PNG: &[u8] = include_bytes!("../assets/fleetglass.png");
@@ -82,7 +84,7 @@ impl ksni::Tray for FleetglassTray {
     }
 
     fn title(&self) -> String {
-        "Fleetglass".into()
+        format!("Fleetglass {}", env!("CARGO_PKG_VERSION"))
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -91,6 +93,7 @@ impl ksni::Tray for FleetglassTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let tx_vis = self.tx.clone();
+        let tx_save = self.tx.clone();
         let exe = std::env::current_exe().unwrap_or_default();
         let settings_bin = exe.with_file_name("fleetglass-settings");
         vec![
@@ -98,6 +101,14 @@ impl ksni::Tray for FleetglassTray {
                 label: "Show/Hide Fleetglass".into(),
                 activate: Box::new(move |_| {
                     let _ = tx_vis.send(TrayCmd::ToggleVisibility);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Save Layout".into(),
+                activate: Box::new(move |_| {
+                    let _ = tx_save.send(TrayCmd::SaveLayout);
                 }),
                 ..Default::default()
             }

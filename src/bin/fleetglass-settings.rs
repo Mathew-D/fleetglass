@@ -170,7 +170,7 @@ fn main() {
     app.connect_activate(move |app| {
         let win = gtk4::ApplicationWindow::builder()
             .application(app)
-            .title("Fleetglass Settings")
+            .title(&format!("Fleetglass Settings v{}", env!("CARGO_PKG_VERSION")))
             .default_width(840)
             .default_height(600)
             .modal(false)
@@ -408,14 +408,23 @@ fn main() {
                     .unwrap_or("-");
                 acct.set_active_id(Some(cur_acct));
                 // Duplicate digits are allowed on purpose for manual
-                // sharing; grouped clients ignore their own digit.
+                // sharing. The digit combo edits the effective hotkey
+                // key: the title itself when ungrouped, "group:<acct>"
+                // when grouped (all account members share that digit).
                 let combo = gtk4::ComboBoxText::new();
                 combo.append(Some("auto"), "Auto");
                 for d in 1..=9u8 {
                     combo.append(Some(&d.to_string()), &d.to_string());
                 }
+                let eff_key = |acct_id: &str| {
+                    if acct_id == "-" {
+                        title.clone()
+                    } else {
+                        format!("group:{acct_id}")
+                    }
+                };
                 let digit = hotkey_keys
-                    .get(title)
+                    .get(eff_key(cur_acct).as_str())
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
                 if (1..=9).contains(&digit) {
@@ -424,12 +433,30 @@ fn main() {
                     combo.set_active_id(Some("auto"));
                 }
                 {
+                    // Switching the account slot retargets the digit
+                    // combo at the new effective key's stored digit.
                     let key_c = combo.clone();
+                    let title_c = title.clone();
+                    let hk_c = hotkey_keys.clone();
                     acct.connect_active_id_notify(move |c| {
-                        key_c.set_sensitive(c.active_id().as_deref() == Some("-"));
+                        let id = c.active_id().unwrap_or_else(|| "-".into());
+                        let key = if id == "-" {
+                            title_c.clone()
+                        } else {
+                            format!("group:{id}")
+                        };
+                        let d = hk_c
+                            .get(key.as_str())
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let id_str = if (1..=9).contains(&d) {
+                            d.to_string()
+                        } else {
+                            "auto".to_string()
+                        };
+                        key_c.set_active_id(Some(id_str.as_str()));
                     });
                 }
-                combo.set_sensitive(cur_acct == "-");
                 client_rows.borrow_mut().push((
                     title.clone(),
                     cb.clone(),
@@ -441,6 +468,33 @@ fn main() {
                 r.append(&acct);
                 r.append(&combo);
                 list.append(&r);
+            }
+            // Rows sharing an account slot edit the same "group:<acct>"
+            // digit: mirror digit changes across siblings so they can't
+            // disagree (GTK only emits notify on an actual change, so
+            // the propagation terminates).
+            let row_widgets: Vec<(gtk4::ComboBoxText, gtk4::ComboBoxText)> = client_rows
+                .borrow()
+                .iter()
+                .map(|(_, _, c, a)| (a.clone(), c.clone()))
+                .collect();
+            for (acct_w, combo_w) in &row_widgets {
+                let siblings = row_widgets.clone();
+                let acct_c = acct_w.clone();
+                let combo_c = combo_w.clone();
+                combo_c.connect_active_id_notify(move |c| {
+                    let Some(acct) = acct_c.active_id() else { return };
+                    if acct.as_str() == "-" {
+                        return;
+                    }
+                    if let Some(id) = c.active_id() {
+                        for (sa, sc) in &siblings {
+                            if sa.active_id().as_deref() == Some(acct.as_str()) {
+                                sc.set_active_id(Some(id.as_str()));
+                            }
+                        }
+                    }
+                });
             }
             scroll.set_child(Some(&list));
             cli_v.append(&scroll);
@@ -492,14 +546,41 @@ fn main() {
         btns.set_margin_top(10);
         btns.set_margin_bottom(6);
         btns.set_margin_end(10);
+        let save_layout = gtk4::Button::with_label("Save Layout");
         let cancel = gtk4::Button::with_label("Cancel");
         let apply = gtk4::Button::with_label("Apply");
         apply.add_css_class("suggested-action");
+        btns.append(&save_layout);
         btns.append(&cancel);
         btns.append(&apply);
         outer.append(&btns);
 
         win.set_child(Some(&outer));
+
+        // Save Layout: the overlay mirrors live thumbnail positions to
+        // layout-state.json; copy them into config.json's
+        // thumbnail_positions so they survive restarts.
+        save_layout.connect_clicked(|_| {
+            let Ok(text) = std::fs::read_to_string(
+                fleetglass::config_dir().join("layout-state.json"),
+            ) else {
+                return;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                return;
+            };
+            let Some(pos) = v.get("positions").cloned() else {
+                return;
+            };
+            let mut cfg = load_config();
+            if !cfg.is_object() {
+                cfg = json!({});
+            }
+            cfg.as_object_mut()
+                .unwrap()
+                .insert("thumbnail_positions".to_string(), pos);
+            save_config(&cfg);
+        });
 
         // Apply: merge our keys into the existing config, preserving the rest.
         let apply_click = {
@@ -509,6 +590,7 @@ fn main() {
                 mods_combo.clone(),
             );
             let client_rows_c = client_rows.clone();
+            let hk_existing_c = hotkey_keys.clone();
             let (ha, zh, sg, es, so, aot, hk, hko, pg) = (
                 hide_active.clone(), zoom_hover.clone(), snap_grid.clone(),
                 edge_snap.clone(), show_overlay.clone(), always_on_top.clone(),
@@ -554,9 +636,28 @@ fn main() {
                 // Only rewrite the per-client maps when the dialog actually
                 // listed clients; an empty roster must not wipe them.
                 if !client_rows_c.borrow().is_empty() {
+                    // Keep hotkey_keys entries the dialog does not manage:
+                    // "group:<acct>" digits for accounts with no listed
+                    // rows and digits for titles absent from the roster
+                    // (the overlay treats absent keys as reserved).
+                    // Entries for listed titles are rebuilt below.
+                    let row_titles: std::collections::HashSet<String> = client_rows_c
+                        .borrow()
+                        .iter()
+                        .map(|(t, ..)| t.clone())
+                        .collect();
                     let mut hk_map = serde_json::Map::new();
+                    for (k, val) in hk_existing_c.iter() {
+                        if k.starts_with("group:") || !row_titles.contains(k) {
+                            hk_map.insert(k.clone(), val.clone());
+                        }
+                    }
                     let mut hk_groups = serde_json::Map::new();
                     let mut paused: Vec<String> = Vec::new();
+                    // First row per account decides the group's digit;
+                    // sibling combos are kept in sync so they agree.
+                    let mut group_digits: std::collections::HashMap<String, Option<u64>> =
+                        std::collections::HashMap::new();
                     for (title, cb, combo, acct) in client_rows_c.borrow().iter() {
                         if cb.is_active() {
                             paused.push(title.clone());
@@ -564,6 +665,12 @@ fn main() {
                         let acct_id = acct.active_id().unwrap_or_else(|| "-".into());
                         if acct_id != "-" {
                             hk_groups.insert(title.clone(), json!(acct_id.to_string()));
+                            group_digits.entry(acct_id.to_string()).or_insert_with(|| {
+                                combo
+                                    .active_id()
+                                    .and_then(|id| id.parse::<u64>().ok())
+                                    .filter(|d| (1..=9).contains(d))
+                            });
                             continue; // grouped clients use the group's digit
                         }
                         if let Some(id) = combo.active_id() {
@@ -571,6 +678,17 @@ fn main() {
                                 if let Ok(d) = id.parse::<u64>() {
                                     hk_map.insert(title.clone(), json!(d));
                                 }
+                            }
+                        }
+                    }
+                    for (acct, d) in group_digits {
+                        let key = format!("group:{acct}");
+                        match d {
+                            Some(d) => {
+                                hk_map.insert(key, json!(d));
+                            }
+                            None => {
+                                hk_map.remove(&key);
                             }
                         }
                     }

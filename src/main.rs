@@ -135,11 +135,14 @@ impl Default for Settings {
     }
 }
 
-/// Rebuild the title->position map from live thumbnail state and persist.
+/// Rebuild the title->position map from live thumbnail state and mirror
+/// it to layout-state.json for the settings dialog's Save Layout button.
 /// Thumb x/y is the source of truth: positions also move on the
 /// focus-change swap, not just on drags, so saving only the dragged
 /// entry would write stale spots for every other thumbnail.
-fn sync_and_save_positions(inner: &mut Inner) {
+/// config.json's thumbnail_positions is only rewritten on an explicit
+/// Save Layout (tray menu or settings button).
+fn sync_positions(inner: &mut Inner) {
     let entries: Vec<(String, f64, f64)> = inner
         .thumbs
         .iter()
@@ -148,8 +151,30 @@ fn sync_and_save_positions(inner: &mut Inner) {
     for (title, x, y) in entries {
         inner.settings.positions.insert(title, (x, y));
     }
+    write_layout_state(&inner.settings.positions);
+}
+
+/// Explicit layout save: persist the live thumbnail positions into
+/// config.json's thumbnail_positions.
+fn save_layout(inner: &mut Inner) {
+    sync_positions(inner);
     if let Some(s) = save_positions(&inner.settings.positions) {
         inner.cfg_text = s;
+    }
+}
+
+/// Mirror live thumbnail positions to layout-state.json in the config
+/// dir so the settings dialog (a separate process) can offer Save
+/// Layout without an IPC channel. Same shape as thumbnail_positions.
+fn write_layout_state(positions: &HashMap<String, (f64, f64)>) {
+    let mut obj = serde_json::Map::new();
+    for (k, (x, y)) in positions {
+        obj.insert(k.clone(), serde_json::json!([x.round() as i64, y.round() as i64]));
+    }
+    let v = serde_json::json!({ "positions": Value::Object(obj) });
+    let path = fleetglass::config_dir().join("layout-state.json");
+    if let Ok(s) = serde_json::to_string(&v) {
+        let _ = std::fs::write(path, s);
     }
 }
 
@@ -413,7 +438,7 @@ struct Inner {
     /// Authoritative layout from Umbriel IPC `outputs` (wl_output geometry
     /// is all zeros on Umbriel).
     ipc_outputs: Vec<IpcOutput>,
-    /// Spawn/de-overlap changed positions; flushed to config once per tick.
+    /// Spawn/de-overlap changed positions; synced once per tick.
     positions_dirty: bool,
     handles: HashMap<ObjectId, HandleInfo>,
     thumbs: Vec<Thumb>,
@@ -1236,7 +1261,7 @@ fn handle_pointer_event(state: &mut ClientState, _pointer: &wl_pointer::WlPointe
                         }
                     }
                     if moved_pos.is_some() {
-                        sync_and_save_positions(&mut inner);
+                        sync_positions(&mut inner);
                     }
                 }
             }
@@ -2023,7 +2048,7 @@ fn update_focus_state(inner: &mut Inner, active_id: Option<String>, qh: &QueueHa
                 if !inner.thumbs[oi].pinned && !inner.thumbs[ni].pinned {
                     inner.thumbs[oi].set_pos(nx, ny);
                     inner.thumbs[ni].set_pos(ox, oy);
-                    sync_and_save_positions(inner);
+                    sync_positions(inner);
                 }
             }
         }
@@ -2513,6 +2538,11 @@ fn capture_wake_deadline(
 }
 
 fn main() -> Result<(), String> {
+    // `fleetglass --version` prints the package version and exits.
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!("fleetglass {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // `fleetglass --settings` opens the GTK settings dialog and exits;
     // it edits config.json which a running overlay picks up live.
     if std::env::args().any(|a| a == "--settings" || a == "-s") {
@@ -2523,6 +2553,7 @@ fn main() -> Result<(), String> {
             .map_err(|e| format!("spawn settings dialog: {e}"))?;
         return Ok(());
     }
+    eprintln!("[fleetglass] v{} starting", env!("CARGO_PKG_VERSION"));
     let settings = load_settings();
     eprintln!("[fleetglass] settings: {}x{} fps={} edge_snap={} grid={} zoom={}",
         settings.thumb_w, settings.thumb_h, 1000 / settings.refresh_ms.max(1),
@@ -2847,7 +2878,7 @@ fn main() -> Result<(), String> {
                     }
                 }
                 if !stale.is_empty() {
-                    sync_and_save_positions(&mut inner);
+                    sync_positions(&mut inner);
                 }
             }
         }
@@ -2857,7 +2888,7 @@ fn main() -> Result<(), String> {
             let mut inner = state.inner.borrow_mut();
             if inner.positions_dirty {
                 inner.positions_dirty = false;
-                sync_and_save_positions(&mut inner);
+                sync_positions(&mut inner);
             }
         }
 
@@ -2930,10 +2961,17 @@ fn main() -> Result<(), String> {
         {
             let mut inner = state.inner.borrow_mut();
             let mut toggled = false;
+            let mut save_layout_cmd = false;
             if let Some(rx) = &inner.tray_rx {
-                while rx.try_recv().is_ok() {
-                    toggled = true;
+                while let Ok(cmd) = rx.try_recv() {
+                    match cmd {
+                        tray::TrayCmd::ToggleVisibility => toggled = true,
+                        tray::TrayCmd::SaveLayout => save_layout_cmd = true,
+                    }
                 }
+            }
+            if save_layout_cmd {
+                save_layout(&mut inner);
             }
             if toggled {
                 toggle_thumbnails_visibility(&mut inner, &qh, "tray");

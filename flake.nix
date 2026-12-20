@@ -18,12 +18,12 @@
         let
           pkgs = import nixpkgs { inherit system; };
           src = pkgs.lib.cleanSource ./.;
+          version = (pkgs.lib.importTOML ./Cargo.toml).package.version;
         in
         {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "fleetglass";
-            version = "0.1.0";
-            inherit src;
+            inherit version src;
 
             cargoLock.lockFile = ./Cargo.lock;
 
