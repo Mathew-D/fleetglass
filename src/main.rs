@@ -2187,7 +2187,10 @@ fn hk_chord(mods: &str, key: &str) -> Option<String> {
 /// which resolve() checks before the stored trigger. Umbriel reloads its
 /// config live and rebinds affected sessions.
 fn write_umbriel_overrides(mods: &str) {
-    let path = format!("{}/.config/umbriel/config.toml", env!("HOME"));
+    // Runtime HOME, not env!("HOME"): the nix build sandbox bakes
+    // /homeless-shelter into compile-time env! values.
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let path = format!("{home}/.config/umbriel/config.toml");
     let original = std::fs::read_to_string(&path).unwrap_or_default();
     let mut text = original.clone();
     // Drop any existing fleetglass section (duplicate TOML tables are a
@@ -2224,6 +2227,9 @@ fn write_umbriel_overrides(mods: &str) {
     // never rewrite the file with identical content.
     if text == original {
         return;
+    }
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
     match std::fs::write(&path, &text) {
         Ok(()) => eprintln!("[hotkeys] wrote umbriel overrides for mods={mods}"),

@@ -21,6 +21,23 @@ pub const SNAP_DIST: f64 = 12.0;
 fn font() -> Option<&'static fontdue::Font> {
     static FONT: OnceLock<Option<fontdue::Font>> = OnceLock::new();
     FONT.get_or_init(|| {
+        // Fontconfig first: on NixOS fonts live in /nix/store and are only
+        // reachable through fc-match/fc-list, not fixed paths.
+        for spec in ["DejaVu Sans:style=Bold", "DejaVu Sans"] {
+            if let Ok(out) = std::process::Command::new("fc-match")
+                .args(["-f", "%{file}", spec])
+                .output()
+            {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path.is_empty() {
+                    if let Ok(data) = std::fs::read(&path) {
+                        if let Ok(f) = fontdue::Font::from_bytes(data, fontdue::FontSettings::default()) {
+                            return Some(f);
+                        }
+                    }
+                }
+            }
+        }
         let mut paths: Vec<std::path::PathBuf> = [
             "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/TTF/DejaVuSans.ttf",

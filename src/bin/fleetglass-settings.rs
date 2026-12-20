@@ -6,7 +6,7 @@
 
 use gtk4::prelude::*;
 use serde_json::{json, Map, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::env;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -432,6 +432,10 @@ fn main() {
                 } else {
                     combo.set_active_id(Some("auto"));
                 }
+                // Grouped clients share the group's digit; the per-toon
+                // keybind combo is display-only (the account slot is the
+                // binding).
+                combo.set_sensitive(cur_acct == "-");
                 {
                     // Switching the account slot retargets the digit
                     // combo at the new effective key's stored digit.
@@ -440,6 +444,7 @@ fn main() {
                     let hk_c = hotkey_keys.clone();
                     acct.connect_active_id_notify(move |c| {
                         let id = c.active_id().unwrap_or_else(|| "-".into());
+                        key_c.set_sensitive(id == "-");
                         let key = if id == "-" {
                             title_c.clone()
                         } else {
@@ -471,8 +476,11 @@ fn main() {
             }
             // Rows sharing an account slot edit the same "group:<acct>"
             // digit: mirror digit changes across siblings so they can't
-            // disagree (GTK only emits notify on an actual change, so
-            // the propagation terminates).
+            // disagree. set_active_id emits notify synchronously, so a
+            // shared guard keeps the mirror updates from recursing back
+            // into each other; the outermost handler's loop already
+            // covers every sibling, making nested notifies redundant.
+            let propagating = Rc::new(Cell::new(false));
             let row_widgets: Vec<(gtk4::ComboBoxText, gtk4::ComboBoxText)> = client_rows
                 .borrow()
                 .iter()
@@ -482,18 +490,25 @@ fn main() {
                 let siblings = row_widgets.clone();
                 let acct_c = acct_w.clone();
                 let combo_c = combo_w.clone();
+                let busy = propagating.clone();
                 combo_c.connect_active_id_notify(move |c| {
-                    let Some(acct) = acct_c.active_id() else { return };
-                    if acct.as_str() == "-" {
+                    if busy.replace(true) {
                         return;
                     }
-                    if let Some(id) = c.active_id() {
-                        for (sa, sc) in &siblings {
-                            if sa.active_id().as_deref() == Some(acct.as_str()) {
-                                sc.set_active_id(Some(id.as_str()));
+                    if let Some(acct) = acct_c.active_id() {
+                        if acct.as_str() != "-" {
+                            if let Some(id) = c.active_id() {
+                                for (sa, sc) in &siblings {
+                                    if sa.active_id().as_deref() == Some(acct.as_str())
+                                        && sc.active_id().as_deref() != Some(id.as_str())
+                                    {
+                                        sc.set_active_id(Some(id.as_str()));
+                                    }
+                                }
                             }
                         }
                     }
+                    busy.set(false);
                 });
             }
             scroll.set_child(Some(&list));
