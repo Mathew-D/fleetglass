@@ -36,11 +36,13 @@ fn roundtrip(req: &Value) -> Result<Value, String> {
     Ok(v.get("ok").cloned().unwrap_or(Value::Null))
 }
 
-pub fn windows() -> Vec<Value> {
+pub fn windows_result() -> Result<Vec<Value>, String> {
     roundtrip(&json!({"cmd": "windows"}))
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
+        .and_then(|v| v.as_array().cloned().ok_or_else(|| "bad windows reply".to_string()))
+}
+
+pub fn windows() -> Vec<Value> {
+    windows_result().unwrap_or_default()
 }
 
 /// Raw `outputs` query: connector name, layout position, logical size, scale.

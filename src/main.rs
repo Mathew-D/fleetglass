@@ -2642,10 +2642,22 @@ fn main() -> Result<(), String> {
             apply_windows_snapshot(&state, &qh, &last_windows);
         } else if last_resnap.elapsed() > Duration::from_secs(2) {
             last_resnap = Instant::now();
-            // Refresh output layout + retry spawns for late handles.
+            // Refresh output layout + retry spawns for late handles, and
+            // resync the window list with a one-shot query: subscribe
+            // events missed while the stream was reconnecting would
+            // otherwise leave last_windows stale and the thumb unspawned
+            // until restart.
             state.inner.borrow_mut().ipc_outputs = parse_ipc_outputs(&ipc_mod::outputs());
-            if !last_windows.is_empty() {
-                apply_windows_snapshot(&state, &qh, &last_windows);
+            match ipc_mod::windows_result() {
+                Ok(fresh) => {
+                    last_windows = fresh;
+                    apply_windows_snapshot(&state, &qh, &last_windows);
+                }
+                Err(_) => {
+                    if !last_windows.is_empty() {
+                        apply_windows_snapshot(&state, &qh, &last_windows);
+                    }
+                }
             }
         }
 
