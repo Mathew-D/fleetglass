@@ -79,7 +79,9 @@ struct Settings {
     zoom_on_hover: bool,
     zoom_factor: f64,
     border_color: [u8; 4], // BGRA
-    positions: HashMap<String, (f64, f64)>,
+    /// Saved layout spots in spawn order: thumbnail i claims spot i.
+    /// Character-agnostic — whoever spawns first gets the first spot.
+    slot_positions: Vec<(f64, f64)>,
     /// Connector name ("DP-2") to pin all thumbnails to, or "auto".
     output_name: String,
     /// Hide the thumbnail of the focused EVE client.
@@ -120,7 +122,7 @@ impl Default for Settings {
             zoom_on_hover: false,
             zoom_factor: ZOOM,
             border_color: [0x00, 0xff, 0x00, 0xff], // #00FF00 BGRA
-            positions: HashMap::new(),
+            slot_positions: Vec::new(),
             output_name: "auto".to_string(),
             hide_active: false,
             show_overlay: true,
@@ -135,43 +137,38 @@ impl Default for Settings {
     }
 }
 
-/// Rebuild the title->position map from live thumbnail state and mirror
-/// it to layout-state.json for the settings dialog's Save Layout button.
-/// Thumb x/y is the source of truth: positions also move on the
-/// focus-change swap, not just on drags, so saving only the dragged
-/// entry would write stale spots for every other thumbnail.
-/// config.json's thumbnail_positions is only rewritten on an explicit
-/// Save Layout (tray menu or settings button).
+/// Rebuild the slot-position list from live thumbnail state (thumb order =
+/// slot order) and mirror it to layout-state.json for the settings
+/// dialog's Save Layout button. Thumb x/y is the source of truth:
+/// positions also move on the focus-change swap, not just on drags, so
+/// saving only the dragged entry would write stale spots for every other
+/// thumbnail. config.json's thumbnail_positions is only rewritten on an
+/// explicit Save Layout (tray menu or settings button).
 fn sync_positions(inner: &mut Inner) {
-    let entries: Vec<(String, f64, f64)> = inner
-        .thumbs
-        .iter()
-        .map(|t| (t.title.clone(), t.x, t.y))
-        .collect();
-    for (title, x, y) in entries {
-        inner.settings.positions.insert(title, (x, y));
-    }
-    write_layout_state(&inner.settings.positions);
+    inner.settings.slot_positions =
+        inner.thumbs.iter().map(|t| (t.x, t.y)).collect();
+    write_layout_state(&inner.settings.slot_positions);
 }
 
 /// Explicit layout save: persist the live thumbnail positions into
 /// config.json's thumbnail_positions.
 fn save_layout(inner: &mut Inner) {
     sync_positions(inner);
-    if let Some(s) = save_positions(&inner.settings.positions) {
+    if let Some(s) = save_positions(&inner.settings.slot_positions) {
         inner.cfg_text = s;
     }
 }
 
 /// Mirror live thumbnail positions to layout-state.json in the config
 /// dir so the settings dialog (a separate process) can offer Save
-/// Layout without an IPC channel. Same shape as thumbnail_positions.
-fn write_layout_state(positions: &HashMap<String, (f64, f64)>) {
-    let mut obj = serde_json::Map::new();
-    for (k, (x, y)) in positions {
-        obj.insert(k.clone(), serde_json::json!([x.round() as i64, y.round() as i64]));
-    }
-    let v = serde_json::json!({ "positions": Value::Object(obj) });
+/// Layout without an IPC channel. Same shape as thumbnail_positions:
+/// an ordered array of [x, y] spots.
+fn write_layout_state(slots: &[(f64, f64)]) {
+    let arr: Vec<Value> = slots
+        .iter()
+        .map(|(x, y)| serde_json::json!([x.round() as i64, y.round() as i64]))
+        .collect();
+    let v = serde_json::json!({ "positions": arr });
     let path = fleetglass::config_dir().join("layout-state.json");
     if let Ok(s) = serde_json::to_string(&v) {
         let _ = std::fs::write(path, s);
@@ -179,18 +176,18 @@ fn write_layout_state(positions: &HashMap<String, (f64, f64)>) {
 }
 
 /// Persist thumbnail positions back into PodSight's config.json, preserving
-/// every other key (we only replace the thumbnail_positions object).
-fn save_positions(positions: &HashMap<String, (f64, f64)>) -> Option<String> {
+/// every other key (we only replace the thumbnail_positions value).
+fn save_positions(slots: &[(f64, f64)]) -> Option<String> {
     let path = fleetglass::config_dir().join("config.json").to_string_lossy().to_string();
     let mut v: Value = std::fs::read_to_string(&path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_else(|| serde_json::json!({}));
-    let mut pos = serde_json::Map::new();
-    for (k, (x, y)) in positions {
-        pos.insert(k.clone(), serde_json::json!([x.round() as i64, y.round() as i64]));
-    }
-    v["thumbnail_positions"] = Value::Object(pos);
+    let arr: Vec<Value> = slots
+        .iter()
+        .map(|(x, y)| serde_json::json!([x.round() as i64, y.round() as i64]))
+        .collect();
+    v["thumbnail_positions"] = Value::Array(arr);
     if let Ok(s) = serde_json::to_string_pretty(&v) {
         if std::fs::write(&path, &s).is_ok() {
             return Some(s);
@@ -337,12 +334,12 @@ fn settings_from_str(text: &str) -> Settings {
         }
     }
     if let Some(pos) = get("thumbnail_positions") {
-        if let Value::Object(map) = pos {
-            for (k, val) in map {
-                if let Some(arr) = val.as_array() {
-                    if arr.len() == 2 {
-                        if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
-                            s.positions.insert(k.clone(), (x, y));
+        if let Value::Array(arr) = pos {
+            for val in arr {
+                if let Some(pair) = val.as_array() {
+                    if pair.len() == 2 {
+                        if let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) {
+                            s.slot_positions.push((x, y));
                         }
                     }
                 }
@@ -1427,14 +1424,14 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
     };
 
     let idx = inner.thumbs.len();
-    // Positions are keyed by window title in PodSight's config.json.
-    // Positions are used exactly as saved — overlapping layouts are the
-    // user's choice (Python behaved the same); only the fallback grid for
-    // never-positioned windows is pre-spaced.
+    // Saved layout is an ordered list of spots; the Nth thumbnail to
+    // spawn claims spot N, whoever it is. Positions are used exactly as
+    // saved — overlapping layouts are the user's choice; only the
+    // fallback grid for never-positioned windows is pre-spaced.
     let (sx, sy) = inner
         .settings
-        .positions
-        .get(&title)
+        .slot_positions
+        .get(idx)
         .copied()
         .unwrap_or_else(|| {
             let n = inner.thumbs.len() as f64;
@@ -1753,28 +1750,42 @@ fn respawn_thumbs_for_output(inner: &mut Inner) {
     } else {
         enabled.iter().find(|o| o.name == wanted).cloned()
     };
-    // Shift every thumb by (new origin - old containing origin).
+    // Refresh slot_positions from live thumbs first: slot i mirrors
+    // thumbs[i], and the shift below updates both.
+    sync_positions(inner);
+    // Shift every slot by (new origin - old containing origin) so the
+    // layout survives the move. Two passes: compute shifts immutably,
+    // then apply to both thumb and its mirrored slot.
     if let Some(dst) = &target {
-        for t in inner.thumbs.iter_mut() {
-            let old = enabled
-                .iter()
-                .find(|o| t.x >= o.x && t.x < o.x + o.w && t.y >= o.y && t.y < o.y + o.h)
-                .or_else(|| {
-                    enabled
-                        .iter()
-                        .min_by(|a, b| {
-                            let da = (t.x - (a.x + a.w / 2.0)).powi(2) + (t.y - (a.y + a.h / 2.0)).powi(2);
-                            let db = (t.x - (b.x + b.w / 2.0)).powi(2) + (t.y - (b.y + b.h / 2.0)).powi(2);
-                            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                });
-            if let Some(old) = old {
-                let title = t.title.clone();
-                let nx = t.x - old.x + dst.x;
-                let ny = t.y - old.y + dst.y;
-                t.x = nx;
-                t.y = ny;
-                inner.settings.positions.insert(title, (nx, ny));
+        let shifts: Vec<(usize, f64, f64)> = inner
+            .thumbs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let old = enabled
+                    .iter()
+                    .find(|o| t.x >= o.x && t.x < o.x + o.w && t.y >= o.y && t.y < o.y + o.h)
+                    .or_else(|| {
+                        enabled
+                            .iter()
+                            .min_by(|a, b| {
+                                let da = (t.x - (a.x + a.w / 2.0)).powi(2)
+                                    + (t.y - (a.y + a.h / 2.0)).powi(2);
+                                let db = (t.x - (b.x + b.w / 2.0)).powi(2)
+                                    + (t.y - (b.y + b.h / 2.0)).powi(2);
+                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                    })?;
+                Some((i, dst.x - old.x, dst.y - old.y))
+            })
+            .collect();
+        for (i, dx, dy) in shifts {
+            let t = &mut inner.thumbs[i];
+            t.x += dx;
+            t.y += dy;
+            if let Some(slot) = inner.settings.slot_positions.get_mut(i) {
+                slot.0 += dx;
+                slot.1 += dy;
             }
         }
     }
