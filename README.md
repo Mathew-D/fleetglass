@@ -23,7 +23,6 @@ and a GTK4 settings helper. Config lives at
 ./install.sh --autostart     # also launch Fleetglass at login
 ./install.sh --uninstall     # remove everything
 
-cd rust
 cargo build --release
 ./target/release/fleetglass              # overlay
 ./target/release/fleetglass --settings   # settings dialog
@@ -32,6 +31,22 @@ cargo test --release                      # unit tests
 
 Requires a Wayland session on Umbriel (or a compositor advertising the
 same protocols) with EVE clients running as native Wayland windows.
+
+## Nix
+
+A `flake.nix` provides a package and a dev shell:
+
+```bash
+nix run .          # build and run the overlay
+nix build          # build the package (binary + icon + .desktop)
+nix develop        # dev shell with cargo, rustc, gtk4, libgbm, pkg-config
+```
+
+The dev shell sets `LIBRARY_PATH` so `src/gbm.rs`'s `#[link(name = "gbm")]`
+finds libgbm; outside Nix, install the GTK4/libepoxy/libgbm development
+packages for your distro first. Font rendering for thumbnail labels goes
+through fontconfig (`fc-match`), so any fontconfig-visible DejaVu works -
+no fonts need to be bundled.
 
 ## Layout
 
@@ -58,6 +73,10 @@ toggles, hotkey enable + modifiers + badges, active border color,
 positions and pins. The settings dialog edits it live; the overlay
 watches the file and applies changes without restart, including
 output switches (full thumbnail respawn).
+
+Saved layouts are character-agnostic: `thumbnail_positions` is an
+ordered array of `[x, y]` spots and the Nth thumbnail to spawn claims
+spot N, so the same layout applies no matter which clients are running.
 
 The settings dialog's Display section also shows the active capture
 backend. The overlay reports it in

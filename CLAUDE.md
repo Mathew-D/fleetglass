@@ -16,7 +16,6 @@ GTK4 settings helper. Config: `~/.config/fleetglass/config.json`.
 ./install.sh                 # build + install to ~/.local (binaries,
                              # icon, .desktop launcher; --autostart,
                              # --uninstall, --no-build flags)
-cd rust
 cargo build --release
 ./target/release/fleetglass              # overlay
 ./target/release/fleetglass --settings   # settings dialog
