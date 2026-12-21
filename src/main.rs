@@ -79,8 +79,9 @@ struct Settings {
     zoom_on_hover: bool,
     zoom_factor: f64,
     border_color: [u8; 4], // BGRA
-    /// Saved layout spots in spawn order: thumbnail i claims spot i.
-    /// Character-agnostic — whoever spawns first gets the first spot.
+    /// Saved layout spots claimed by index: each thumbnail owns the slot
+    /// it spawned into until removed, so spots persist regardless of
+    /// which client occupies them.
     slot_positions: Vec<(f64, f64)>,
     /// Connector name ("DP-2") to pin all thumbnails to, or "auto".
     output_name: String,
@@ -137,30 +138,31 @@ impl Default for Settings {
     }
 }
 
-/// Rebuild the slot-position list from live thumbnail state (thumb order =
-/// slot order) and mirror it to layout-state.json for the settings
+/// Write each thumbnail's live position back to the slot it claimed and
+/// mirror the whole spot list to layout-state.json for the settings
 /// dialog's Save Layout button. Thumb x/y is the source of truth:
-/// positions also move on the focus-change swap, not just on drags, so
-/// saving only the dragged entry would write stale spots for every other
-/// thumbnail. config.json's thumbnail_positions is only rewritten on an
-/// explicit Save Layout (tray menu or settings button).
+/// positions also move on the focus-change swap, not just on drags.
+/// Unclaimed slots (absent clients, spots not yet spawned into) are
+/// preserved untouched, so the saved layout never collapses mid-boot.
+/// config.json's thumbnail_positions is only rewritten on an explicit
+/// Save Layout (tray menu or settings button).
 fn sync_positions(inner: &mut Inner) {
-    // Slot i mirrors thumbs[i], but spots beyond the live roster are
-    // preserved: EVE clients spawn staggered and a sync between spawns
-    // must not collapse the saved layout to only the thumbs seen so far
-    // (later spawns would fall back to the grid).
-    let n = inner.thumbs.len();
-    let old = std::mem::take(&mut inner.settings.slot_positions);
-    let mut slots = Vec::with_capacity(n.max(old.len()));
-    for i in 0..n.max(old.len()) {
-        if let Some(t) = inner.thumbs.get(i) {
-            slots.push((t.x, t.y));
-        } else if let Some(p) = old.get(i) {
-            slots.push(*p);
+    let need = inner
+        .thumbs
+        .iter()
+        .map(|t| t.pos_slot)
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
+    if inner.settings.slot_positions.len() < need {
+        inner.settings.slot_positions.resize(need, (0.0, 0.0));
+    }
+    for t in &inner.thumbs {
+        if t.pos_slot != usize::MAX {
+            inner.settings.slot_positions[t.pos_slot] = (t.x, t.y);
         }
     }
-    inner.settings.slot_positions = slots.clone();
-    write_layout_state(&slots);
+    write_layout_state(&inner.settings.slot_positions);
 }
 
 /// Explicit layout save: persist the live thumbnail positions into
@@ -1437,20 +1439,28 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
     };
 
     let idx = inner.thumbs.len();
-    // Saved layout is an ordered list of spots; the Nth thumbnail to
-    // spawn claims spot N, whoever it is. Positions are used exactly as
-    // saved — overlapping layouts are the user's choice; only the
-    // fallback grid for never-positioned windows is pre-spaced.
-    let (sx, sy) = inner
-        .settings
-        .slot_positions
-        .get(idx)
-        .copied()
-        .unwrap_or_else(|| {
+    // Claim the lowest unclaimed saved spot; a closed client's spot is
+    // freed for the next spawn. Thumbnails beyond the saved layout fall
+    // back to the pre-spaced grid and append a fresh slot once their
+    // final (clamped) position is known.
+    let claimed: std::collections::HashSet<usize> =
+        inner.thumbs.iter().map(|t| t.pos_slot).collect();
+    let (sx, sy, mut pos_slot) = match (0..inner.settings.slot_positions.len())
+        .find(|i| !claimed.contains(i))
+    {
+        Some(i) => {
+            let p = inner.settings.slot_positions[i];
+            (p.0, p.1, i)
+        }
+        None => {
             let n = inner.thumbs.len() as f64;
-            (100.0 + (n % 4.0) * (inner.settings.thumb_w as f64 + 16.0),
-             100.0 + (n / 4.0).floor() * (inner.settings.thumb_h as f64 + 16.0))
-        });
+            (
+                100.0 + (n % 4.0) * (inner.settings.thumb_w as f64 + 16.0),
+                100.0 + (n / 4.0).floor() * (inner.settings.thumb_h as f64 + 16.0),
+                usize::MAX,
+            )
+        }
+    };
     let Some((output, out_geo)) = pick_output(&inner, sx, sy) else {
         eprintln!("[spawn] no output for {wid}");
         return;
@@ -1465,6 +1475,10 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
         out_geo.y,
         out_geo.y + (out_geo.h as i32 - inner.settings.thumb_h).max(0) as f64,
     );
+    if pos_slot == usize::MAX {
+        pos_slot = inner.settings.slot_positions.len();
+        inner.settings.slot_positions.push((sx, sy));
+    }
     let scale = out_geo.scale.round().max(1.0) as i32;
     let w = inner.settings.thumb_w;
     let h = inner.settings.thumb_h;
@@ -1563,6 +1577,7 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
     let t = Thumb {
         window_id: wid.clone(),
         title,
+        pos_slot,
         x: sx,
         y: sy,
         w,
@@ -1796,9 +1811,10 @@ fn respawn_thumbs_for_output(inner: &mut Inner) {
             let t = &mut inner.thumbs[i];
             t.x += dx;
             t.y += dy;
-            if let Some(slot) = inner.settings.slot_positions.get_mut(i) {
-                slot.0 += dx;
-                slot.1 += dy;
+            let slot = t.pos_slot;
+            if let Some(s) = inner.settings.slot_positions.get_mut(slot) {
+                s.0 += dx;
+                s.1 += dy;
             }
         }
     }

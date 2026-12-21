@@ -292,6 +292,11 @@ pub struct Drag {
 pub struct Thumb {
     pub window_id: String,
     pub title: String,
+    /// Index into Settings::slot_positions this thumb claimed at spawn.
+    /// The thumb owns the slot until it is removed; sync_positions writes
+    /// live coords back to it, so saved spots persist regardless of which
+    /// client occupies them.
+    pub pos_slot: usize,
     pub x: f64,
     pub y: f64,
     pub w: i32,
