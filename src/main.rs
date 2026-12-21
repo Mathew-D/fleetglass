@@ -145,9 +145,22 @@ impl Default for Settings {
 /// thumbnail. config.json's thumbnail_positions is only rewritten on an
 /// explicit Save Layout (tray menu or settings button).
 fn sync_positions(inner: &mut Inner) {
-    inner.settings.slot_positions =
-        inner.thumbs.iter().map(|t| (t.x, t.y)).collect();
-    write_layout_state(&inner.settings.slot_positions);
+    // Slot i mirrors thumbs[i], but spots beyond the live roster are
+    // preserved: EVE clients spawn staggered and a sync between spawns
+    // must not collapse the saved layout to only the thumbs seen so far
+    // (later spawns would fall back to the grid).
+    let n = inner.thumbs.len();
+    let old = std::mem::take(&mut inner.settings.slot_positions);
+    let mut slots = Vec::with_capacity(n.max(old.len()));
+    for i in 0..n.max(old.len()) {
+        if let Some(t) = inner.thumbs.get(i) {
+            slots.push((t.x, t.y));
+        } else if let Some(p) = old.get(i) {
+            slots.push(*p);
+        }
+    }
+    inner.settings.slot_positions = slots.clone();
+    write_layout_state(&slots);
 }
 
 /// Explicit layout save: persist the live thumbnail positions into
