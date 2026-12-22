@@ -151,6 +151,7 @@ fn sync_positions(inner: &mut Inner) {
         .thumbs
         .iter()
         .map(|t| t.pos_slot)
+        .filter(|s| *s != usize::MAX)
         .max()
         .map(|m| m + 1)
         .unwrap_or(0);
@@ -162,14 +163,30 @@ fn sync_positions(inner: &mut Inner) {
             inner.settings.slot_positions[t.pos_slot] = (t.x, t.y);
         }
     }
-    write_layout_state(&inner.settings.slot_positions);
+    write_layout_state(inner);
+}
+
+/// Live positions of visible thumbnails in slot order. Hidden thumbs
+/// (pos_slot usize::MAX) and spots whose client is absent are excluded,
+/// so this is exactly "the spots currently on screen" — what an explicit
+/// Save Layout persists, overriding whatever was saved before.
+fn visible_slot_coords(inner: &Inner) -> Vec<(f64, f64)> {
+    let mut v: Vec<(usize, f64, f64)> = inner
+        .thumbs
+        .iter()
+        .filter(|t| !t.hidden)
+        .map(|t| (t.pos_slot, t.x, t.y))
+        .collect();
+    v.sort_by_key(|(s, _, _)| *s);
+    v.into_iter().map(|(_, x, y)| (x, y)).collect()
 }
 
 /// Explicit layout save: persist the live thumbnail positions into
 /// config.json's thumbnail_positions.
 fn save_layout(inner: &mut Inner) {
     sync_positions(inner);
-    if let Some(s) = save_positions(&inner.settings.slot_positions) {
+    let spots = visible_slot_coords(inner);
+    if let Some(s) = save_positions(&spots) {
         inner.cfg_text = s;
     }
 }
@@ -177,9 +194,9 @@ fn save_layout(inner: &mut Inner) {
 /// Mirror live thumbnail positions to layout-state.json in the config
 /// dir so the settings dialog (a separate process) can offer Save
 /// Layout without an IPC channel. Same shape as thumbnail_positions:
-/// an ordered array of [x, y] spots.
-fn write_layout_state(slots: &[(f64, f64)]) {
-    let arr: Vec<Value> = slots
+/// an ordered array of [x, y] spots, visible thumbnails only.
+fn write_layout_state(inner: &Inner) {
+    let arr: Vec<Value> = visible_slot_coords(inner)
         .iter()
         .map(|(x, y)| serde_json::json!([x.round() as i64, y.round() as i64]))
         .collect();
@@ -1440,13 +1457,33 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
 
     let idx = inner.thumbs.len();
     // Claim the lowest unclaimed saved spot; a closed client's spot is
-    // freed for the next spawn. Thumbnails beyond the saved layout fall
-    // back to the pre-spaced grid and append a fresh slot once their
-    // final (clamped) position is known.
-    let claimed: std::collections::HashSet<usize> =
-        inner.thumbs.iter().map(|t| t.pos_slot).collect();
+    // freed for the next spawn. A spot whose coordinates match an
+    // already-claimed slot is skipped too: saved layouts can contain
+    // duplicates (older bugs, manual edits) and stacking two thumbnails
+    // on one spot is never intended. Thumbnails beyond the saved layout
+    // fall back to the pre-spaced grid and append a fresh slot once
+    // their final (clamped) position is known.
+    let claimed: std::collections::HashSet<usize> = inner
+        .thumbs
+        .iter()
+        .filter(|t| !t.hidden)
+        .map(|t| t.pos_slot)
+        .filter(|s| *s != usize::MAX)
+        .collect();
+    let claimed_coords: std::collections::HashSet<(i64, i64)> = claimed
+        .iter()
+        .filter_map(|i| inner.settings.slot_positions.get(*i))
+        .map(|p| (p.0.round() as i64, p.1.round() as i64))
+        .collect();
+    let spot_free = |i: usize| {
+        if claimed.contains(&i) {
+            return false;
+        }
+        let p = inner.settings.slot_positions[i];
+        !claimed_coords.contains(&(p.0.round() as i64, p.1.round() as i64))
+    };
     let (sx, sy, mut pos_slot) = match (0..inner.settings.slot_positions.len())
-        .find(|i| !claimed.contains(i))
+        .find(|i| spot_free(*i))
     {
         Some(i) => {
             let p = inner.settings.slot_positions[i];
@@ -2088,6 +2125,11 @@ fn update_focus_state(inner: &mut Inner, active_id: Option<String>, qh: &QueueHa
                 if !inner.thumbs[oi].pinned && !inner.thumbs[ni].pinned {
                     inner.thumbs[oi].set_pos(nx, ny);
                     inner.thumbs[ni].set_pos(ox, oy);
+                    // Swap layout slots too: the newly visible thumb
+                    // takes over the newly hidden thumb's spot.
+                    let (lo, hi) = if oi < ni { (oi, ni) } else { (ni, oi) };
+                    let (left, right) = inner.thumbs.split_at_mut(hi);
+                    std::mem::swap(&mut left[lo].pos_slot, &mut right[0].pos_slot);
                     sync_positions(inner);
                 }
             }
@@ -2099,6 +2141,59 @@ fn update_focus_state(inner: &mut Inner, active_id: Option<String>, qh: &QueueHa
         let want_hidden = inner.thumbs_hidden
             || new_hidden.as_ref() == Some(&t.window_id);
         t.set_hidden(want_hidden, &shm, &compositor, qh);
+    }
+    // Hidden thumbnails release their layout slot; visible ones without
+    // a slot reclaim the lowest free spot (skipping spots already
+    // occupied by another visible thumb) so only shown thumbnails hold
+    // saved positions.
+    let mut slots_changed = false;
+    let mut claimed: std::collections::HashSet<usize> = inner
+        .thumbs
+        .iter()
+        .filter(|t| !t.hidden)
+        .filter_map(|t| (t.pos_slot != usize::MAX).then_some(t.pos_slot))
+        .collect();
+    for t in inner.thumbs.iter_mut() {
+        if t.hidden && t.pos_slot != usize::MAX {
+            t.pos_slot = usize::MAX;
+            slots_changed = true;
+        }
+    }
+    for i in 0..inner.thumbs.len() {
+        if inner.thumbs[i].hidden || inner.thumbs[i].pos_slot != usize::MAX {
+            continue;
+        }
+        let occupied: std::collections::HashSet<(i64, i64)> = inner
+            .thumbs
+            .iter()
+            .enumerate()
+            .filter(|(j, o)| *j != i && !o.hidden)
+            .map(|(_, o)| (o.x.round() as i64, o.y.round() as i64))
+            .collect();
+        let free = (0..inner.settings.slot_positions.len()).find(|s| {
+            !claimed.contains(s) && {
+                let p = inner.settings.slot_positions[*s];
+                !occupied.contains(&(p.0.round() as i64, p.1.round() as i64))
+            }
+        });
+        match free {
+            Some(s) => {
+                inner.thumbs[i].pos_slot = s;
+                claimed.insert(s);
+                let p = inner.settings.slot_positions[s];
+                inner.thumbs[i].set_pos(p.0, p.1);
+                slots_changed = true;
+            }
+            None => {
+                let p = (inner.thumbs[i].x, inner.thumbs[i].y);
+                inner.thumbs[i].pos_slot = inner.settings.slot_positions.len();
+                inner.settings.slot_positions.push(p);
+                slots_changed = true;
+            }
+        }
+    }
+    if slots_changed {
+        inner.positions_dirty = true;
     }
 }
 
