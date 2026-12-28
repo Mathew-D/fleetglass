@@ -352,12 +352,16 @@ fn main() {
                     .collect()
             })
             .unwrap_or_default();
+        // "group:<acct>" hotkey_keys entries are digits, not titles —
+        // listing them would spawn phantom rows that write junk back
+        // into hotkey_groups on every Apply.
         let mut stale: Vec<String> = hotkey_keys
             .keys()
             .map(String::as_str)
             .chain(paused_set.iter().map(String::as_str))
             .chain(hotkey_groups.keys().map(String::as_str))
             .filter(|t| !live_titles.iter().any(|l| l == t))
+            .filter(|t| !t.starts_with("group:"))
             .map(String::from)
             .collect();
         stale.sort();
@@ -371,7 +375,7 @@ fn main() {
             let cli = frame("Clients");
             let cli_v = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
             let hint = gtk4::Label::new(Some(
-                "Pause freezes the thumbnail; acct groups share one hotkey digit; keys set solo digits.",
+                "Pause freezes the thumbnail; acct groups share one hotkey digit (edit any row in the group).",
             ));
             hint.set_halign(gtk4::Align::Start);
             hint.set_margin_start(10);
@@ -432,10 +436,10 @@ fn main() {
                 } else {
                     combo.set_active_id(Some("auto"));
                 }
-                // Grouped clients share the group's digit; the per-toon
-                // keybind combo is display-only (the account slot is the
-                // binding).
-                combo.set_sensitive(cur_acct == "-");
+                // Grouped clients share the group's digit: the combo edits
+                // the effective key (the title when ungrouped, the shared
+                // "group:<acct>" digit when grouped) and sibling rows stay
+                // in sync via the mirror handler below.
                 {
                     // Switching the account slot retargets the digit
                     // combo at the new effective key's stored digit.
@@ -444,7 +448,6 @@ fn main() {
                     let hk_c = hotkey_keys.clone();
                     acct.connect_active_id_notify(move |c| {
                         let id = c.active_id().unwrap_or_else(|| "-".into());
-                        key_c.set_sensitive(id == "-");
                         let key = if id == "-" {
                             title_c.clone()
                         } else {

@@ -211,10 +211,12 @@ fn write_layout_state(inner: &Inner) {
 /// every other key (we only replace the thumbnail_positions value).
 fn save_positions(slots: &[(f64, f64)]) -> Option<String> {
     let path = fleetglass::config_dir().join("config.json").to_string_lossy().to_string();
-    let mut v: Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut v: Value = if text.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(&text).ok()?
+    };
     let arr: Vec<Value> = slots
         .iter()
         .map(|(x, y)| serde_json::json!([x.round() as i64, y.round() as i64]))
@@ -232,10 +234,12 @@ fn save_positions(slots: &[(f64, f64)]) -> Option<String> {
 /// every other key (same rewrite pattern as save_positions).
 fn save_hotkey_keys(keys: &HashMap<String, u8>) -> Option<String> {
     let path = fleetglass::config_dir().join("config.json").to_string_lossy().to_string();
-    let mut v: Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut v: Value = if text.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(&text).ok()?
+    };
     let mut entries: Vec<(&String, &u8)> = keys.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     let mut obj = serde_json::Map::new();
@@ -254,10 +258,12 @@ fn save_hotkey_keys(keys: &HashMap<String, u8>) -> Option<String> {
 /// Persist the paused-client title set into config.json (sorted array).
 fn save_paused_clients(paused: &HashSet<String>) -> Option<String> {
     let path = fleetglass::config_dir().join("config.json").to_string_lossy().to_string();
-    let mut v: Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut v: Value = if text.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(&text).ok()?
+    };
     let mut list: Vec<&String> = paused.iter().collect();
     list.sort();
     v["paused_clients"] = serde_json::json!(list);
@@ -337,7 +343,10 @@ fn settings_from_str(text: &str) -> Settings {
     if let Some(keys) = get("hotkey_keys") {
         if let Value::Object(map) = keys {
             for (k, val) in map {
-                if let Some(d) = val.as_u64() {
+                let d = val
+                    .as_u64()
+                    .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+                if let Some(d) = d {
                     if (1..=9).contains(&d) {
                         s.hotkey_keys.insert(k.clone(), d as u8);
                     }
@@ -357,9 +366,13 @@ fn settings_from_str(text: &str) -> Settings {
     if let Some(groups) = get("hotkey_groups") {
         if let Value::Object(map) = groups {
             for (k, val) in map {
-                if let Some(g) = val.as_str() {
+                let g = val
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| val.as_u64().map(|n| n.to_string()));
+                if let Some(g) = g {
                     if !g.is_empty() {
-                        s.hotkey_groups.insert(k.clone(), g.to_string());
+                        s.hotkey_groups.insert(k.clone(), g);
                     }
                 }
             }
@@ -1482,20 +1495,34 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
         let p = inner.settings.slot_positions[i];
         !claimed_coords.contains(&(p.0.round() as i64, p.1.round() as i64))
     };
-    let (sx, sy, mut pos_slot) = match (0..inner.settings.slot_positions.len())
-        .find(|i| spot_free(*i))
-    {
-        Some(i) => {
-            let p = inner.settings.slot_positions[i];
-            (p.0, p.1, i)
-        }
-        None => {
-            let n = inner.thumbs.len() as f64;
-            (
-                100.0 + (n % 4.0) * (inner.settings.thumb_w as f64 + 16.0),
-                100.0 + (n / 4.0).floor() * (inner.settings.thumb_h as f64 + 16.0),
-                usize::MAX,
-            )
+    let fallback_pos = |inner: &Inner| {
+        let n = inner.thumbs.len() as f64;
+        (
+            100.0 + (n % 4.0) * (inner.settings.thumb_w as f64 + 16.0),
+            100.0 + (n / 4.0).floor() * (inner.settings.thumb_h as f64 + 16.0),
+        )
+    };
+    // A thumb that will be hidden on arrival must not claim a saved
+    // spot: with hide_active_client there is always one more client
+    // than saved spots, so the extra would overflow onto the fallback
+    // grid — which clamps into the pinned output's corner. Hidden
+    // thumbs hold no slot; update_focus_state assigns one when they
+    // become visible.
+    let will_hide = inner.thumbs_hidden
+        || inner.hidden_window.as_deref() == Some(wid.as_str());
+    let (sx, sy, mut pos_slot) = if will_hide {
+        let (fx, fy) = fallback_pos(&inner);
+        (fx, fy, usize::MAX)
+    } else {
+        match (0..inner.settings.slot_positions.len()).find(|i| spot_free(*i)) {
+            Some(i) => {
+                let p = inner.settings.slot_positions[i];
+                (p.0, p.1, i)
+            }
+            None => {
+                let (fx, fy) = fallback_pos(&inner);
+                (fx, fy, usize::MAX)
+            }
         }
     };
     let Some((output, out_geo)) = pick_output(&inner, sx, sy) else {
@@ -1512,7 +1539,7 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
         out_geo.y,
         out_geo.y + (out_geo.h as i32 - inner.settings.thumb_h).max(0) as f64,
     );
-    if pos_slot == usize::MAX {
+    if pos_slot == usize::MAX && !will_hide {
         pos_slot = inner.settings.slot_positions.len();
         inner.settings.slot_positions.push((sx, sy));
     }
@@ -2051,6 +2078,18 @@ fn hk_key(settings: &Settings, title: &str) -> String {
 /// an absent key is evicted only when all 9 are taken so live clients
 /// always win.
 fn reconcile_hotkeys(inner: &mut Inner) {
+    // The settings dialog can rewrite hotkey_keys/hotkey_groups at any
+    // time; the config watcher only polls every 500 ms. Fold the on-disk
+    // state in before assigning so save_hotkey_keys can't clobber a
+    // just-applied edit with a stale in-memory map.
+    let cfg_path = fleetglass::config_dir().join("config.json");
+    if let Ok(text) = std::fs::read_to_string(&cfg_path) {
+        if text != inner.cfg_text && serde_json::from_str::<Value>(&text).is_ok() {
+            let fresh = settings_from_str(&text);
+            inner.settings.hotkey_keys = fresh.hotkey_keys;
+            inner.settings.hotkey_groups = fresh.hotkey_groups;
+        }
+    }
     let mut keys: Vec<String> = Vec::new();
     for t in &inner.thumbs {
         let k = hk_key(&inner.settings, &t.title);
@@ -3480,7 +3519,8 @@ mod tests {
             r#"{"hotkey_groups": {"EVE - A": "1", "EVE - B": "", "bad": 3}}"#,
         );
         assert_eq!(s.hotkey_groups["EVE - A"], "1");
-        assert_eq!(s.hotkey_groups.len(), 1); // empty/non-string dropped
+        assert_eq!(s.hotkey_groups["bad"], "3"); // numbers accepted too
+        assert_eq!(s.hotkey_groups.len(), 2); // empty dropped
     }
 
     #[test]
