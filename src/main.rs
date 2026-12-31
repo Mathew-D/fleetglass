@@ -208,71 +208,51 @@ fn write_layout_state(inner: &Inner) {
 }
 
 /// Persist thumbnail positions back into PodSight's config.json, preserving
-/// every other key (we only replace the thumbnail_positions value).
-fn save_positions(slots: &[(f64, f64)]) -> Option<String> {
-    let path = fleetglass::config_dir().join("config.json").to_string_lossy().to_string();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+/// Read-modify-write one top-level key in config.json, preserving every
+/// other key. Returns the new file text, or None when the existing file
+/// fails to parse (never clobber it) or the write fails.
+fn write_config_value(path: &std::path::Path, key: &str, val: Value) -> Option<String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
     let mut v: Value = if text.is_empty() {
         serde_json::json!({})
     } else {
         serde_json::from_str(&text).ok()?
     };
+    v[key] = val;
+    let s = serde_json::to_string_pretty(&v).ok()?;
+    std::fs::write(path, &s).ok()?;
+    Some(s)
+}
+
+/// every other key (we only replace the thumbnail_positions value).
+fn save_positions(slots: &[(f64, f64)]) -> Option<String> {
+    let path = fleetglass::config_dir().join("config.json");
     let arr: Vec<Value> = slots
         .iter()
         .map(|(x, y)| serde_json::json!([x.round() as i64, y.round() as i64]))
         .collect();
-    v["thumbnail_positions"] = Value::Array(arr);
-    if let Ok(s) = serde_json::to_string_pretty(&v) {
-        if std::fs::write(&path, &s).is_ok() {
-            return Some(s);
-        }
-    }
-    None
+    write_config_value(&path, "thumbnail_positions", Value::Array(arr))
 }
 
 /// Persist title->hotkey-digit assignments into config.json, preserving
 /// every other key (same rewrite pattern as save_positions).
 fn save_hotkey_keys(keys: &HashMap<String, u8>) -> Option<String> {
-    let path = fleetglass::config_dir().join("config.json").to_string_lossy().to_string();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut v: Value = if text.is_empty() {
-        serde_json::json!({})
-    } else {
-        serde_json::from_str(&text).ok()?
-    };
+    let path = fleetglass::config_dir().join("config.json");
     let mut entries: Vec<(&String, &u8)> = keys.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     let mut obj = serde_json::Map::new();
     for (k, d) in entries {
         obj.insert(k.clone(), serde_json::json!(*d));
     }
-    v["hotkey_keys"] = Value::Object(obj);
-    if let Ok(s) = serde_json::to_string_pretty(&v) {
-        if std::fs::write(&path, &s).is_ok() {
-            return Some(s);
-        }
-    }
-    None
+    write_config_value(&path, "hotkey_keys", Value::Object(obj))
 }
 
 /// Persist the paused-client title set into config.json (sorted array).
 fn save_paused_clients(paused: &HashSet<String>) -> Option<String> {
-    let path = fleetglass::config_dir().join("config.json").to_string_lossy().to_string();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut v: Value = if text.is_empty() {
-        serde_json::json!({})
-    } else {
-        serde_json::from_str(&text).ok()?
-    };
+    let path = fleetglass::config_dir().join("config.json");
     let mut list: Vec<&String> = paused.iter().collect();
     list.sort();
-    v["paused_clients"] = serde_json::json!(list);
-    if let Ok(s) = serde_json::to_string_pretty(&v) {
-        if std::fs::write(&path, &s).is_ok() {
-            return Some(s);
-        }
-    }
-    None
+    write_config_value(&path, "paused_clients", serde_json::json!(list))
 }
 
 fn load_settings() -> Settings {
@@ -834,6 +814,10 @@ impl Dispatch<wl_output::WlOutput, ()> for ClientState {
         _: &Connection,
         _: &QueueHandle<ClientState>,
     ) {
+        let name_event = match &event {
+            wl_output::Event::Name { name } => Some(name.clone()),
+            _ => None,
+        };
         let mut inner = state.inner.borrow_mut();
         if let Some((_, info)) = inner.outputs.get_mut(&output.id()) {
             match event {
@@ -854,6 +838,24 @@ impl Dispatch<wl_output::WlOutput, ()> for ClientState {
                     info.scale = factor.max(1);
                 }
                 _ => {}
+            }
+        }
+        if let Some(name) = name_event {
+            // Umbriel can re-announce an output (plug, mode change,
+            // resume from sleep): the fresh wl_output and the stale one
+            // then share a connector name. Drop the stale binding so
+            // pick_output can't attach a layer surface to a dead
+            // output — which the compositor places on the focused
+            // screen.
+            let stale: Vec<ObjectId> = inner
+                .outputs
+                .iter()
+                .filter(|(id, (_, i))| *id != &output.id() && i.name == name)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in stale {
+                inner.outputs.remove(&id);
+                inner.output_order.retain(|o| *o != id);
             }
         }
     }
@@ -1390,44 +1392,76 @@ fn is_eve_title(title: &str) -> bool {
 /// Resolve the wl_output proxy + layout geometry for a thumbnail position.
 /// Geometry comes from the IPC `outputs` table (matched by connector name);
 /// `thumbnail_output` in config forces a specific connector.
+/// Pick which enabled IPC output a thumbnail belongs on: the pinned
+/// `thumbnail_output` name wins; "auto" uses the output containing
+/// (x, y), falling back to the nearest output so off-screen saved
+/// positions still land somewhere sane. Returns an index into `enabled`.
+fn choose_ipc_output(enabled: &[IpcOutput], wanted: Option<&str>, x: f64, y: f64) -> Option<usize> {
+    if let Some(name) = wanted {
+        return enabled.iter().position(|o| o.name == name);
+    }
+    enabled
+        .iter()
+        .position(|o| x >= o.x && x < o.x + o.w && y >= o.y && y < o.y + o.h)
+        .or_else(|| {
+            // Position outside every output (stale layout, monitor
+            // change): pick the output whose rect is nearest rather
+            // than blindly the largest, so thumbnails land where the
+            // user last had them.
+            fn dist2(o: &IpcOutput, x: f64, y: f64) -> f64 {
+                let dx = if x < o.x { o.x - x } else if x > o.x + o.w { x - (o.x + o.w) } else { 0.0 };
+                let dy = if y < o.y { o.y - y } else if y > o.y + o.h { y - (o.y + o.h) } else { 0.0 };
+                dx * dx + dy * dy
+            }
+            enabled
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    dist2(a, x, y).partial_cmp(&dist2(b, x, y)).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+        })
+}
+
+/// Lowest saved-layout slot not already claimed, skipping slots whose
+/// coordinates duplicate a claimed one (saved layouts can contain
+/// duplicates; stacking two thumbnails is never intended). None when
+/// every saved spot is taken.
+fn claim_saved_spot(claimed: &std::collections::HashSet<usize>, slots: &[(f64, f64)]) -> Option<usize> {
+    let occupied: std::collections::HashSet<(i64, i64)> = claimed
+        .iter()
+        .filter_map(|i| slots.get(*i))
+        .map(|p| (p.0.round() as i64, p.1.round() as i64))
+        .collect();
+    (0..slots.len()).find(|i| {
+        !claimed.contains(i) && {
+            let p = slots[*i];
+            !occupied.contains(&(p.0.round() as i64, p.1.round() as i64))
+        }
+    })
+}
+
 fn pick_output(inner: &Inner, x: f64, y: f64) -> Option<(wl_output::WlOutput, IpcOutput)> {
     let wanted = if inner.settings.output_name == "auto" {
         None
     } else {
         Some(inner.settings.output_name.as_str())
     };
-    let enabled: Vec<&IpcOutput> = inner.ipc_outputs.iter().filter(|o| o.enabled).collect();
-    let chosen = if let Some(name) = wanted {
-        enabled.iter().find(|o| o.name == name).copied()
-    } else {
-        enabled
-            .iter()
-            .find(|o| x >= o.x && x < o.x + o.w && y >= o.y && y < o.y + o.h)
-            .copied()
-            .or_else(|| {
-                // Position outside every output (stale layout, monitor
-                // change): pick the output whose rect is nearest rather
-                // than blindly the largest, so thumbnails land where the
-                // user last had them.
-                fn dist2(o: &IpcOutput, x: f64, y: f64) -> f64 {
-                    let dx = if x < o.x { o.x - x } else if x > o.x + o.w { x - (o.x + o.w) } else { 0.0 };
-                    let dy = if y < o.y { o.y - y } else if y > o.y + o.h { y - (o.y + o.h) } else { 0.0 };
-                    dx * dx + dy * dy
-                }
-                enabled
-                    .iter()
-                    .min_by(|a, b| {
-                        dist2(a, x, y).partial_cmp(&dist2(b, x, y)).unwrap()
-                    })
-                    .copied()
-            })
-    }?;
+    let enabled: Vec<IpcOutput> = inner.ipc_outputs.iter().filter(|o| o.enabled).cloned().collect();
+    let chosen = enabled.get(choose_ipc_output(&enabled, wanted, x, y)?)?.clone();
+    // Prefer the most recently bound wl_output with this connector
+    // name: Umbriel can re-announce an output, and a stale wl_output
+    // left in the map would otherwise be an arbitrary HashMap pick —
+    // binding a layer surface to a dead output drops it on whatever
+    // screen has focus.
     let proxy = inner
-        .outputs
-        .values()
+        .output_order
+        .iter()
+        .rev()
+        .filter_map(|id| inner.outputs.get(id))
         .find(|(_, info)| info.name == chosen.name)
         .map(|(p, _)| p.clone())?;
-    Some((proxy, chosen.clone()))
+    Some((proxy, chosen))
 }
 
 fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value) {
@@ -1483,18 +1517,6 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
         .map(|t| t.pos_slot)
         .filter(|s| *s != usize::MAX)
         .collect();
-    let claimed_coords: std::collections::HashSet<(i64, i64)> = claimed
-        .iter()
-        .filter_map(|i| inner.settings.slot_positions.get(*i))
-        .map(|p| (p.0.round() as i64, p.1.round() as i64))
-        .collect();
-    let spot_free = |i: usize| {
-        if claimed.contains(&i) {
-            return false;
-        }
-        let p = inner.settings.slot_positions[i];
-        !claimed_coords.contains(&(p.0.round() as i64, p.1.round() as i64))
-    };
     let fallback_pos = |inner: &Inner| {
         let n = inner.thumbs.len() as f64;
         (
@@ -1514,7 +1536,7 @@ fn spawn_thumb(state: &ClientState, qh: &QueueHandle<ClientState>, entry: &Value
         let (fx, fy) = fallback_pos(&inner);
         (fx, fy, usize::MAX)
     } else {
-        match (0..inner.settings.slot_positions.len()).find(|i| spot_free(*i)) {
+        match claim_saved_spot(&claimed, &inner.settings.slot_positions) {
             Some(i) => {
                 let p = inner.settings.slot_positions[i];
                 (p.0, p.1, i)
@@ -3532,5 +3554,117 @@ mod tests {
         assert!(s.paused_clients.contains("EVE - B"));
         assert_eq!(s.paused_clients.len(), 2); // non-strings dropped
         assert!(settings_from_str("{}").paused_clients.is_empty());
+    }
+
+    fn ipc_out(name: &str, x: f64, y: f64, w: f64, h: f64, enabled: bool) -> IpcOutput {
+        IpcOutput {
+            name: name.into(),
+            x,
+            y,
+            w,
+            h,
+            scale: 1.0,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn choose_ipc_output_pinned_name_wins() {
+        let outs = vec![
+            ipc_out("DP-1", 0.0, 0.0, 1920.0, 1080.0, true),
+            ipc_out("DP-2", 1920.0, 0.0, 1920.0, 1080.0, true),
+        ];
+        // Point inside DP-1 but pinned to DP-2 -> DP-2.
+        assert_eq!(choose_ipc_output(&outs, Some("DP-2"), 100.0, 100.0), Some(1));
+        // Unknown pinned name -> no output rather than a wrong one.
+        assert_eq!(choose_ipc_output(&outs, Some("DP-9"), 100.0, 100.0), None);
+    }
+
+    #[test]
+    fn choose_ipc_output_auto_uses_position() {
+        let outs = vec![
+            ipc_out("DP-1", 0.0, 0.0, 1920.0, 1080.0, true),
+            ipc_out("DP-2", 1920.0, 0.0, 1920.0, 1080.0, true),
+            ipc_out("HDMI", 3840.0, 0.0, 1920.0, 1080.0, false),
+        ];
+        // pick_output filters to enabled outputs before choosing.
+        let enabled: Vec<IpcOutput> = outs.iter().filter(|o| o.enabled).cloned().collect();
+        let outs = &enabled[..];
+        assert_eq!(choose_ipc_output(outs, None, 2000.0, 500.0), Some(1));
+        // Outside every output -> nearest enabled output wins.
+        assert_eq!(choose_ipc_output(outs, None, 5000.0, 500.0), Some(1));
+        assert_eq!(choose_ipc_output(outs, None, -500.0, -500.0), Some(0));
+        // Disabled outputs are not in `enabled` (pick_output filters);
+        // an empty list yields None.
+        assert_eq!(choose_ipc_output(&[], None, 0.0, 0.0), None);
+        assert_eq!(choose_ipc_output(&[], Some("DP-2"), 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn parse_ipc_outputs_reads_geometry() {
+        let entries = serde_json::json!([
+            {
+                "name": "DP-2",
+                "position": {"x": 2560, "y": 1147},
+                "logical_size": {"width": 2560, "height": 1440},
+                "scale": 1.0,
+                "enabled": true
+            },
+            {"name": "DP-9"}, // missing position/size -> skipped
+            "garbage"
+        ]);
+        let outs = parse_ipc_outputs(entries.as_array().unwrap());
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0].name, "DP-2");
+        assert_eq!(outs[0].x, 2560.0);
+        assert_eq!(outs[0].y, 1147.0);
+        assert_eq!(outs[0].w, 2560.0);
+        assert_eq!(outs[0].h, 1440.0);
+        assert!(outs[0].enabled);
+    }
+
+    #[test]
+    fn claim_saved_spot_picks_lowest_free() {
+        let slots = vec![(0.0, 0.0), (100.0, 0.0), (200.0, 0.0)];
+        assert_eq!(claim_saved_spot(&Default::default(), &slots), Some(0));
+        assert_eq!(claim_saved_spot(&[0].into_iter().collect(), &slots), Some(1));
+        assert_eq!(claim_saved_spot(&[0, 2].into_iter().collect(), &slots), Some(1));
+        // Every saved spot taken -> None (caller falls back to grid).
+        assert_eq!(claim_saved_spot(&[0, 1, 2].into_iter().collect(), &slots), None);
+        assert_eq!(claim_saved_spot(&Default::default(), &[]), None);
+    }
+
+    #[test]
+    fn claim_saved_spot_skips_duplicate_coords() {
+        // Slot 1 duplicates slot 0's position; claiming 0 must push the
+        // next spawn to slot 2 rather than stack on the same spot.
+        let slots = vec![(10.0, 10.0), (10.4, 10.2), (50.0, 50.0)];
+        assert_eq!(claim_saved_spot(&[0].into_iter().collect(), &slots), Some(2));
+        // Rounding matters: coords within 0.5px count as the same spot.
+        assert_eq!(claim_saved_spot(&[1].into_iter().collect(), &slots), Some(2));
+        // A claimed index pointing past the end is ignored, not fatal.
+        assert_eq!(claim_saved_spot(&[9].into_iter().collect(), &slots), Some(0));
+    }
+
+    #[test]
+    fn write_config_value_preserves_other_keys() {
+        let dir = std::env::temp_dir().join(format!("fleetglass-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"a": 1, "hotkey_keys": {"x": 2}}"#).unwrap();
+        let out = write_config_value(&path, "paused_clients", serde_json::json!(["t"])).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["a"], serde_json::json!(1));
+        assert_eq!(v["hotkey_keys"], serde_json::json!({"x": 2}));
+        assert_eq!(v["paused_clients"], serde_json::json!(["t"]));
+        // An unparseable file is left untouched rather than clobbered.
+        std::fs::write(&path, "not json").unwrap();
+        assert!(write_config_value(&path, "k", serde_json::json!(1)).is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+        // Missing file starts from an empty object.
+        let missing = dir.join("missing.json");
+        let out = write_config_value(&missing, "k", serde_json::json!(1)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["k"], serde_json::json!(1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
